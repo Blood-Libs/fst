@@ -43,11 +43,25 @@ priv const COMMON_INPUTS_INV: [u8; 256] = [
     240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
 ]
 
+/// Bitmasks for fast single-load 1..=8-byte little-endian decoding.
+priv const UNPACK_MASKS: [u64; 9] = [
+    0u64,
+    0x0000_0000_0000_00ffu64,
+    0x0000_0000_0000_ffffu64,
+    0x0000_0000_00ff_ffffu64,
+    0x0000_0000_ffff_ffffu64,
+    0x0000_00ff_ffff_ffffu64,
+    0x0000_ffff_ffff_ffffu64,
+    0x00ff_ffff_ffff_ffffu64,
+    0xffff_ffff_ffff_ffffu64,
+]
+
 /// Map an input byte to its 1-based inline common-input code (`1..=max`), or `0` if not common.
+@overflow(wrap)
 @inline
 priv fn common_idx(input: u8, max: u8) -> u8 {
     let rank: u32 = COMMON_INPUTS[input.to_u64()].to_u32()
-    let val: u32 = (rank + 1u32) % 256u32
+    let val: u32 = (rank + 1u32) & 0xffu32
     if val > max.to_u32() {
         0u8
     } else {
@@ -56,6 +70,7 @@ priv fn common_idx(input: u8, max: u8) -> u8 {
 }
 
 /// Decode a 1-based inline common-input code (`1..=63`) back to its byte value, or `.None` for `0`.
+@overflow(wrap)
 @inline
 priv fn common_input(idx: u8) -> Option<u8> {
     if idx == 0u8 {
@@ -66,6 +81,7 @@ priv fn common_input(idx: u8) -> Option<u8> {
 }
 
 /// Minimum number of little-endian bytes (`1..=8`) required to represent `n`.
+@overflow(wrap)
 @inline
 priv fn pack_size(n: u64) -> u8 {
     if n < (1u64 << 8) {
@@ -88,18 +104,29 @@ priv fn pack_size(n: u64) -> u8 {
 }
 
 /// Write `n` in exactly `nbytes` (`1..=8`) little-endian bytes into `out`.
+@overflow(wrap)
 @inline
 priv fn pack_uint_in(mut out: std.bytes.Bytes, n: u64, nbytes: u8) requires nbytes >= 1 && nbytes <= 8 {
-    let cur: u64 = n
-    let i: u8 = 0u8
-    while i < nbytes {
-        out.push_byte((cur & 0xffu64).to_u8())
-        cur = cur >> 8
-        i += 1u8
+    match nbytes {
+        1u8 => out.push_byte((n & 0xffu64).to_u8()),
+        2u8 => out.push_u16_le((n & 0xffffu64).to_u16()),
+        3u8 => out.push_u24_le((n & 0xff_ffffu64).to_u32()),
+        4u8 => out.push_u32_le((n & 0xffff_ffffu64).to_u32()),
+        8u8 => out.push_u64_le(n),
+        _ => {
+            let cur: u64 = n
+            let i: u8 = 0u8
+            while i < nbytes {
+                out.push_byte((cur & 0xffu64).to_u8())
+                cur = cur >> 8
+                i += 1u8
+            }
+        }
     }
 }
 
 /// Write `n` in the smallest number of little-endian bytes (`1..=8`) and return that byte count.
+@overflow(wrap)
 @inline
 priv fn pack_uint(mut out: std.bytes.Bytes, n: u64) -> u8 {
     let nb: u8 = pack_size(n)
@@ -107,12 +134,10 @@ priv fn pack_uint(mut out: std.bytes.Bytes, n: u64) -> u8 {
     nb
 }
 
-/// Decode `nbytes` (`1..=8`) little-endian bytes starting at `data[at]`, returning `.None` if out of bounds.
-@inline
-priv fn unpack_uint_checked(data: [u8], at: u64, nbytes: u64) -> Option<u64> {
-    if nbytes < 1u64 || nbytes > 8u64 {
-        return .None
-    }
+/// Cold byte-by-byte fallback for `unpack_uint_checked` when fewer than 8 bytes remain in `data`.
+@cold
+@overflow(wrap)
+priv fn unpack_uint_slow(data: [u8], at: u64, nbytes: u64) -> Option<u64> {
     if at > data.len() || data.len() - at < nbytes {
         return .None
     }
@@ -126,7 +151,34 @@ priv fn unpack_uint_checked(data: [u8], at: u64, nbytes: u64) -> Option<u64> {
     .Some(acc)
 }
 
+/// Decode `nbytes` (`1..=8`) little-endian bytes starting at `data[at]`, returning `.None` if out of bounds.
+@overflow(wrap)
+@inline
+priv fn unpack_uint_checked(data: [u8], at: u64, nbytes: u64) -> Option<u64> {
+    if nbytes < 1u64 || nbytes > 8u64 {
+        return .None
+    }
+    let dlen: u64 = data.len()
+    if dlen >= 8u64 && at <= dlen - 8u64 {
+        return .Some(std.bytes.load_u64_le(data, at) & UNPACK_MASKS[nbytes])
+    }
+    unpack_uint_slow(data, at, nbytes)
+}
+
+/// Fast decode of `nbytes` (`1..=8`) little-endian bytes when `at + nbytes <= data.len()` is already known.
+@overflow(wrap)
+@inline
+priv fn unpack_uint_fast(data: [u8], at: u64, nbytes: u64) -> u64 {
+    let dlen: u64 = data.len()
+    if dlen >= 8u64 && at <= dlen - 8u64 {
+        std.bytes.load_u64_le(data, at) & UNPACK_MASKS[nbytes]
+    } else {
+        unpack_uint_slow(data, at, nbytes) ?? 0u64
+    }
+}
+
 /// Number of bytes required to delta-encode `trans_addr` relative to `node_addr`.
+@overflow(wrap)
 @inline
 priv fn pack_delta_size(node_addr: u64, trans_addr: u64) -> u8 {
     let delta: u64 = if trans_addr == EMPTY_ADDRESS {
@@ -138,6 +190,7 @@ priv fn pack_delta_size(node_addr: u64, trans_addr: u64) -> u8 {
 }
 
 /// Write delta-encoded `trans_addr` relative to `node_addr` in exactly `nbytes` bytes.
+@overflow(wrap)
 @inline
 priv fn pack_delta_in(
     mut out: std.bytes.Bytes,
@@ -154,6 +207,7 @@ priv fn pack_delta_in(
 }
 
 /// Write delta-encoded `trans_addr` relative to `node_addr` in minimal bytes and return the byte count.
+@overflow(wrap)
 @inline
 priv fn pack_delta(mut out: std.bytes.Bytes, node_addr: u64, trans_addr: u64) -> u8 {
     let nb: u8 = pack_delta_size(node_addr, trans_addr)
@@ -163,6 +217,7 @@ priv fn pack_delta(mut out: std.bytes.Bytes, node_addr: u64, trans_addr: u64) ->
 
 /// Decode a delta-encoded transition address relative to `node_end`.
 /// Returns `.None` if out of bounds, underflowing, or pointing into the header/sentinel region (`1..16`).
+@overflow(wrap)
 @inline
 priv fn unpack_delta_checked(data: [u8], at: u64, tsize: u64, node_end: u64) -> Option<u64> {
     let .Some(delta) = unpack_uint_checked(data, at, tsize) else { return .None }
@@ -180,18 +235,21 @@ priv fn unpack_delta_checked(data: [u8], at: u64, tsize: u64, node_end: u64) -> 
 }
 
 /// Encode `(tsize, osize)` (each `0..=8`) into a single `PackSizes` byte.
+@overflow(wrap)
 @inline
 priv fn encode_pack_sizes(tsize: u8, osize: u8) -> u8 requires tsize <= 8 && osize <= 8 {
     (tsize << 4) | osize
 }
 
 /// Extract transition-address pack byte size (high nibble) from a `PackSizes` byte.
+@overflow(wrap)
 @inline
 priv fn decode_tsize(v: u8) -> u64 {
     ((v & 0xf0u8) >> 4).to_u64()
 }
 
 /// Extract output pack byte size (low nibble) from a `PackSizes` byte.
+@overflow(wrap)
 @inline
 priv fn decode_osize(v: u8) -> u64 {
     (v & 0x0fu8).to_u64()

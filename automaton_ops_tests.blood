@@ -688,3 +688,215 @@ test "property fuzz: arbitrary random bytes never trap in from_bytes or from_byt
     }
     assert !(raw_len < 32u64 && unverified_ok)
 }
+
+test "regression: ctz_u64 and fast ASCII Levenshtein edge cases (d=0/1/2, m=0/31, UTF-8 vs byte)" {
+    for bit in 0u64..64u64 {
+        assert ctz_u64(1u64 << bit) == bit
+    }
+    // Build a map containing empty key, 31-byte key, valid UTF-8, invalid UTF-8 bytes, and prefix chains.
+    let mb: MapBuilder = MapBuilder.new()
+    mb.insert([], 1u64)?
+    mb.insert(b"a", 2u64)?
+    mb.insert(b"ab", 3u64)?
+    mb.insert(b"abc", 4u64)?
+    mb.insert(b"abcd", 5u64)?
+    mb.insert(b"abcdefghij0123456789klmnopqrstu", 31u64)?
+    mb.insert(b"abcdefghij0123456789klmnopqrstuv", 32u64)?
+    mb.insert(b"abcdefghij0123456789klmnopqrstv", 33u64)?
+    mb.insert(b"caf\xc3\xa9", 40u64)?
+    mb.insert(b"cat", 41u64)?
+    mb.insert(b"cat\xff", 42u64)?
+    let m: FstMap = mb.into_map()
+
+    // d=0, m=0 matches only empty key.
+    let z0: Vec<Entry> = m.search(Automaton.levenshtein("", 0u32)).collect(m)
+    assert z0.len() == 1u64 && z0[0u64].key.is_empty() && z0[0u64].value == 1u64
+
+    // d=1, m=0 matches empty key + 1-char key "a".
+    let z1: Vec<Entry> = m.search(Automaton.levenshtein("", 1u32)).collect(m)
+    assert z1.len() == 2u64 && z1[0u64].value == 1u64 && z1[1u64].value == 2u64
+
+    // d=0, m=31 exercises 1-bit live_mask exact-suffix shortcut at root.
+    let e31: Vec<Entry> = m.search(Automaton.levenshtein("abcdefghij0123456789klmnopqrstu", 0u32)).collect(m)
+    assert e31.len() == 1u64 && e31[0u64].value == 31u64
+
+    // d=1, m=31 matches exact + 1-sub + 1-ins (all 3 keys).
+    let f31: Vec<Entry> = m.search(Automaton.levenshtein("abcdefghij0123456789klmnopqrstu", 1u32)).collect(m)
+    assert f31.len() == 3u64 && f31[0u64].value == 31u64 && f31[1u64].value == 32u64 && f31[2u64].value == 33u64
+
+    // UTF-8 mode accepts valid 2-byte scalar "café" within d=1 of "cafe", rejects invalid UTF-8 "cat\xff".
+    let u_cafe: Vec<Entry> = m.search(Automaton.levenshtein("cafe", 1u32)).collect(m)
+    assert u_cafe.len() == 1u64 && u_cafe[0u64].value == 40u64
+    let u_cat: Vec<Entry> = m.search(Automaton.levenshtein("cat", 1u32)).collect(m)
+    assert u_cat.len() == 1u64 && u_cat[0u64].value == 41u64
+
+    // Byte mode accepts "cat\xff" (1 byte insertion from "cat") and rejects "caf\xc3\xa9" at d=1 from "cafe" (2 byte edits).
+    let b_cat: Vec<Entry> = m.search(Automaton.levenshtein_bytes(b"cat", 1u32)).collect(m)
+    assert b_cat.len() == 2u64 && b_cat[0u64].value == 41u64 && b_cat[1u64].value == 42u64
+    let b_cafe: Vec<Entry> = m.search(Automaton.levenshtein_bytes(b"cafe", 1u32)).collect(m)
+    assert b_cafe.is_empty()
+}
+
+test "regression: Subsequence DAG dead-subtree memoization, chain probes, early stop, and unverified parity" {
+    let mb: MapBuilder = MapBuilder.new()
+    let prefixes: [str; 6] = ["aa_", "ab_", "ba_", "bb_", "ca_", "zz_"]
+    let suffixes: [str; 8] = ["001", "002", "cfg_v1", "cfg_v2", "long_chain_alpha", "long_chain_beta", "rx_01", "tx_99"]
+    let keys: Vec<str> = Vec.with_capacity(48u64)
+    let id: u64 = 1u64
+    for pi in 0u64..6u64 {
+        for si in 0u64..8u64 {
+            let k: str = "${prefixes[pi]}${suffixes[si]}"
+            mb.insert_str(k, id * 17u64)?
+            keys.push(move k)
+            id += 1u64
+        }
+    }
+    let m: FstMap = mb.into_map()
+    let unv: FstMap = FstMap.from_bytes_unverified(m.to_vec())?
+
+    let pats: [str; 7] = ["", "a_v2", "b_lca", "z_t9", "xyz", "02", "c_b"]
+    for qi in 0u64..7u64 {
+        let pat: str = pats[qi]
+        let got_v: Vec<StrEntry> = m.search(Automaton.subsequence(pat)).collect_strs(m)?
+        let got_u: Vec<StrEntry> = unv.search(Automaton.subsequence(pat)).collect_strs(unv)?
+        let got_r: Vec<StrEntry> = m.search_range(
+            Automaton.subsequence(pat),
+            Bound.included_str("aa_"),
+            Bound.included_str("zz_zzz"),
+        ).collect_strs(m)?
+        assert got_v == got_u
+        assert got_v == got_r
+        // Verify exact match against brute-force `is_subsequence`.
+        let exp: Vec<str> = Vec.new<str>()
+        for ki in 0u64..keys.len() {
+            let kbs: [u8] = keys[ki]
+            let pbs: [u8] = pat
+            if is_subsequence(kbs, pbs) {
+                exp.push(keys[ki].clone())
+            }
+        }
+        assert got_v.len() == exp.len()
+        for j in 0u64..exp.len() {
+            assert got_v[j].key == exp[j]
+        }
+    }
+
+    // Early stop after 2 matches must not corrupt subsequent fresh streams.
+    let s1: Stream = m.search(Automaton.subsequence("lca"))
+    let first: Option<Entry> = s1.next(m)
+    let second: Option<Entry> = s1.next(m)
+    assert first.is_some() && second.is_some()
+    let all_lca: Vec<StrEntry> = m.search(Automaton.subsequence("lca")).collect_strs(m)?
+    assert all_lca.len() == 12u64
+}
+
+test "regression: OpStream 0/1/2/3/5-way union, intersection, difference, symdiff edge cases" {
+    // 0-way and 1-way.
+    assert OpBuilder.new().union().collect().is_empty()
+    assert OpBuilder.new().intersection().collect().is_empty()
+    assert OpBuilder.new().difference().collect().is_empty()
+    assert OpBuilder.new().symmetric_difference().collect().is_empty()
+
+    let m0: FstMap = FstMap.empty()
+    let b1: MapBuilder = MapBuilder.new()
+    b1.insert_str("a", 10u64)?
+    b1.insert_str("b", 20u64)?
+    b1.insert_str("d", 40u64)?
+    let m1: FstMap = b1.into_map()
+
+    let b2: MapBuilder = MapBuilder.new()
+    b2.insert_str("b", 5u64)?
+    b2.insert_str("c", 30u64)?
+    b2.insert_str("d", 100u64)?
+    let m2: FstMap = b2.into_map()
+
+    // 1-way preserves all entries.
+    let u1: Vec<StrEntry> = OpBuilder.new().add_map(m1.clone()).union().collect_merged_strs(merge_sum)?
+    assert u1.len() == 3u64 && u1[1u64].value == 20u64
+
+    // 2-way fast path with empty + non-empty, and overlapping values (v2 < v1 and v2 > v1).
+    let u2e: Vec<StrEntry> = OpBuilder.new().add_map(m0.clone()).add_map(m1.clone()).union().collect_merged_strs(merge_sum)?
+    assert u2e.len() == 3u64
+    let i2e: Vec<OpEntry> = OpBuilder.new().add_map(m1.clone()).add_map(m0.clone()).intersection().collect()
+    assert i2e.is_empty()
+    let u2: Vec<StrEntry> = OpBuilder.new().add_map(m1.clone()).add_map(m2.clone()).union().collect_merged_strs(merge_sum)?
+    assert u2.len() == 4u64 && u2[0u64].key == "a" && u2[1u64].value == 25u64 && u2[2u64].key == "c" && u2[3u64].value == 140u64
+    let i2: Vec<StrEntry> = OpBuilder.new().add_map(m1.clone()).add_map(m2.clone()).intersection().collect_merged_strs(merge_min)?
+    assert i2.len() == 2u64 && i2[0u64].key == "b" && i2[0u64].value == 5u64 && i2[1u64].key == "d" && i2[1u64].value == 40u64
+    let d2: Vec<StrEntry> = OpBuilder.new().add_map(m1.clone()).add_map(m2.clone()).difference().collect_merged_strs(merge_first)?
+    assert d2.len() == 1u64 && d2[0u64].key == "a"
+    let sd2: Vec<StrEntry> = OpBuilder.new().add_map(m1.clone()).add_map(m2.clone()).symmetric_difference().collect_merged_strs(merge_sum)?
+    assert sd2.len() == 2u64 && sd2[0u64].key == "a" && sd2[1u64].key == "c"
+
+    // 5-way heap path (including duplicates across 3 of 5 and 5 of 5 streams).
+    let b3: MapBuilder = MapBuilder.new()
+    b3.insert_str("b", 1u64)?
+    b3.insert_str("d", 2u64)?
+    b3.insert_str("e", 50u64)?
+    let m3: FstMap = b3.into_map()
+
+    let sd5: Vec<StrEntry> = OpBuilder.new()
+        .add_map(m1.clone())
+        .add_map(m2.clone())
+        .add_map(m3.clone())
+        .add_map(m1.clone())
+        .add_map(m2.clone())
+        .symmetric_difference()
+        .collect_merged_strs(merge_sum)?
+    // m1 and m2 appear twice each (even), so symdiff(m1,m2,m3,m1,m2) == m3!
+    assert sd5.len() == 3u64 && sd5[0u64].key == "b" && sd5[1u64].key == "d" && sd5[2u64].key == "e"
+
+    let i5: Vec<StrEntry> = OpBuilder.new()
+        .add_map(m1.clone())
+        .add_map(m2.clone())
+        .add_map(m3.clone())
+        .add_map(m1.clone())
+        .add_map(m3.clone())
+        .intersection()
+        .collect_merged_strs(merge_sum)?
+    assert i5.len() == 2u64 && i5[0u64].key == "b" && i5[0u64].value == 47u64 && i5[1u64].key == "d" && i5[1u64].value == 184u64
+}
+
+test "regression: RawBuilder error recovery, small MRU registry eviction reuse, and exact minimal parity" {
+    // Out-of-order and duplicate rejection must leave builder usable for subsequent valid keys.
+    let rb: RawBuilder = RawBuilder.with_registry(0u64, 4u64, 2u64)
+    rb.insert_str("beta", 2u64)?
+    let dup_err: bool = try {
+        rb.insert_str("beta", 99u64)?
+        false
+    } catch {
+        Error.DuplicateKey { .. } => true
+        _ => ?
+    }
+    assert dup_err
+    let ooo_err: bool = try {
+        rb.insert_str("alpha", 1u64)?
+        false
+    } catch {
+        Error.OutOfOrder { .. } => true
+        _ => ?
+    }
+    assert ooo_err
+    rb.insert_str("gamma", 3u64)?
+    let rf: RawFst = RawFst.from_bytes(rb.finish())?
+    assert rf.len() == 2u64
+    assert rf.get_str("beta") == .Some(Output.new(2u64))
+    assert rf.get_str("gamma") == .Some(Output.new(3u64))
+
+    // Stress tiny MRU registry (`table_size=4, mru_size=3`) with multi-transition node evictions vs exact minimal.
+    let b_mru: RawBuilder = RawBuilder.with_registry(0u64, 4u64, 3u64)
+    let b_min: RawBuilder = RawBuilder.new_minimal(0u64)
+    for p in 0u64..16u64 {
+        for c in 0u64..4u64 {
+            let k: [u8; 4] = [97u8 + p.to_u8(), 95u8, 48u8 + c.to_u8(), 120u8]
+            let v: u64 = p * 10u64 + c
+            b_mru.insert(k, v)?
+            b_min.insert(k, v)?
+        }
+    }
+    let f_mru: RawFst = RawFst.from_bytes(b_mru.finish())?
+    let f_min: RawFst = RawFst.from_bytes(b_min.finish())?
+    assert f_mru.len() == 64u64 && f_min.len() == 64u64
+    assert f_min.size() <= f_mru.size()
+    assert f_mru.stream().collect(f_mru) == f_min.stream().collect(f_min)
+}

@@ -8,29 +8,41 @@ priv const DEFAULT_REGISTRY_TABLE_SIZE: u64 = 10_000u64
 /// Default MRU slots per bucket (matches BurntSushi/fst).
 priv const DEFAULT_REGISTRY_MRU_SIZE: u64 = 2u64
 
-/// Initial bucket table size before lazy growth up to `max_table_size`.
-priv const INITIAL_REGISTRY_TABLE_SIZE: u64 = 64u64
+/// Initial bucket table size before lazy growth up to `max_table_size` (power of 2).
+priv const INITIAL_REGISTRY_TABLE_SIZE: u64 = 256u64
 
-/// Cached compiled node entry inside the suffix deduplication registry.
+/// Compact `Copy` cached compiled node entry inside the suffix deduplication registry.
+/// Stores `t0` inline so single-transition nodes (~80% of all FST states) incur zero heap allocation
+/// and zero pointer chasing on lookup or eviction. `extra_idx` (`0` = none, `id > 0` = `extra[id - 1]`)
+/// avoids touching the overflow vector unless `trans_len > 1`.
+@derive(Copy)
 priv struct RegistryCell {
     priv addr: u64,
     priv hash: u64,
-    priv node: BuilderNode,
+    priv final_output: u64,
+    priv extra_idx: u32,
+    priv trans_len: u16,
+    priv is_final: bool,
+    priv t0: Transition,
 }
 
 /// Deterministic FNV-1a 64-bit hash over a `BuilderNode` (matches BurntSushi/fst registry hash).
 @overflow(wrap)
+@inline
 priv fn hash_builder_node(node: BuilderNode) -> u64 {
     let prime: u64 = 1_099_511_628_211u64
     let h: u64 = 14_695_981_039_346_656_037u64
     let fin: u64 = if node.is_final { 1u64 } else { 0u64 }
     h = (h ^ fin) * prime
     h = (h ^ node.final_output.value()) * prime
-    for i in 0u64..node.trans.len() {
+    let nt: u64 = node.trans.len()
+    let i: u64 = 0u64
+    while i < nt {
         let t: Transition = node.trans[i]
         h = (h ^ t.inp.to_u64()) * prime
         h = (h ^ t.out.value()) * prime
         h = (h ^ t.addr) * prime
+        i += 1u64
     }
     h
 }
@@ -44,10 +56,51 @@ priv fn hash_builder_node(node: BuilderNode) -> u64 {
 priv struct Registry {
     priv slots: Vec<u64>,
     priv cells: Vec<RegistryCell>,
+    priv extra: Vec<Vec<Transition>>,
     priv table_size: u64,
+    priv table_mask: u64,
     priv max_table_size: u64,
     priv mru_size: u64,
     priv exact: bool,
+}
+
+/// Return `n - 1` when `n` is a non-zero power of two, or `0` to fall back to modulo.
+@overflow(wrap)
+@inline
+priv fn pow2_mask(n: u64) -> u64 {
+    if n > 0u64 && (n & (n - 1u64)) == 0u64 { n - 1u64 } else { 0u64 }
+}
+
+/// Compare a borrowed `BuilderNode` against registry cell `cidx` without cloning.
+@overflow(wrap)
+@inline
+priv fn registry_cell_eq(r: Registry, cidx: u64, node: BuilderNode) -> bool {
+    let cell: RegistryCell = r.cells[cidx]
+    let nt: u64 = node.trans.len()
+    if cell.is_final != node.is_final
+        || cell.final_output != node.final_output.value()
+        || cell.trans_len.to_u64() != nt
+    {
+        return false
+    }
+    if nt == 0u64 {
+        return true
+    }
+    if cell.t0 != node.trans[0u64] {
+        return false
+    }
+    if nt == 1u64 {
+        return true
+    }
+    let ex: [Transition] = r.extra[(cell.extra_idx - 1u32).to_u64()].view_of()
+    let k: u64 = 1u64
+    while k < nt {
+        if ex[k - 1u64] != node.trans[k] {
+            return false
+        }
+        k += 1u64
+    }
+    true
 }
 
 /// Construct a bounded MRU registry with up to `max_table_size` buckets and `mru_size` slots/bucket.
@@ -56,7 +109,9 @@ priv fn Registry.new(max_table_size: u64, mru_size: u64) -> Registry {
         return Registry {
             slots: Vec.new<u64>(),
             cells: Vec.new<RegistryCell>(),
+            extra: Vec.new<Vec<Transition>>(),
             table_size: 0u64,
+            table_mask: 0u64,
             max_table_size: 0u64,
             mru_size: 0u64,
             exact: false,
@@ -70,7 +125,9 @@ priv fn Registry.new(max_table_size: u64, mru_size: u64) -> Registry {
     Registry {
         slots: Vec.filled(init_size * mru_size, 0u64),
         cells: Vec.with_capacity(init_size),
+        extra: Vec.with_capacity(32u64),
         table_size: init_size,
+        table_mask: pow2_mask(init_size),
         max_table_size,
         mru_size,
         exact: false,
@@ -79,11 +136,13 @@ priv fn Registry.new(max_table_size: u64, mru_size: u64) -> Registry {
 
 /// Construct an exact (unbounded, zero-eviction) deduplication registry for strictly minimal FSTs.
 priv fn Registry.new_exact() -> Registry {
-    let init_size: u64 = 128u64
+    let init_size: u64 = 256u64
     Registry {
         slots: Vec.filled(init_size, 0u64),
-        cells: Vec.with_capacity(64u64),
+        cells: Vec.with_capacity(128u64),
+        extra: Vec.with_capacity(32u64),
         table_size: init_size,
+        table_mask: init_size - 1u64,
         max_table_size: 0u64,
         mru_size: 1u64,
         exact: true,
@@ -91,12 +150,14 @@ priv fn Registry.new_exact() -> Registry {
 }
 
 /// Look up `node` in the registry. If found, promotes it in MRU mode and returns its compiled address.
+@overflow(wrap)
+@inline
 priv fn Registry.find(mut r: Registry, node: BuilderNode, h: u64) -> Option<u64> {
     if r.table_size == 0u64 {
         return .None
     }
     if r.exact {
-        let mask: u64 = r.table_size - 1u64
+        let mask: u64 = r.table_mask
         let pos: u64 = h & mask
         let probes: u64 = 0u64
         while probes < r.table_size {
@@ -105,7 +166,7 @@ priv fn Registry.find(mut r: Registry, node: BuilderNode, h: u64) -> Option<u64>
                 return .None
             }
             let cidx: u64 = s - 1u64
-            if r.cells[cidx].hash == h && r.cells[cidx].node == node {
+            if r.cells[cidx].hash == h && registry_cell_eq(r, cidx, node) {
                 return .Some(r.cells[cidx].addr)
             }
             pos = (pos + 1u64) & mask
@@ -113,14 +174,35 @@ priv fn Registry.find(mut r: Registry, node: BuilderNode, h: u64) -> Option<u64>
         }
         return .None
     }
-    let bucket: u64 = h % r.table_size
+    let bucket: u64 = if r.table_mask != 0u64 { h & r.table_mask } else { h % r.table_size }
+    if r.mru_size == 2u64 {
+        let base: u64 = bucket << 1u64
+        let s0: u64 = r.slots[base]
+        if s0 != 0u64 {
+            let c0: u64 = s0 - 1u64
+            if r.cells[c0].hash == h && registry_cell_eq(r, c0, node) {
+                return .Some(r.cells[c0].addr)
+            }
+            let s1: u64 = r.slots[base + 1u64]
+            if s1 != 0u64 {
+                let c1: u64 = s1 - 1u64
+                if r.cells[c1].hash == h && registry_cell_eq(r, c1, node) {
+                    let found_addr: u64 = r.cells[c1].addr
+                    r.slots[base] = s1
+                    r.slots[base + 1u64] = s0
+                    return .Some(found_addr)
+                }
+            }
+        }
+        return .None
+    }
     let base: u64 = bucket * r.mru_size
     let k: u64 = 0u64
     while k < r.mru_size {
         let s: u64 = r.slots[base + k]
         if s != 0u64 {
             let cidx: u64 = s - 1u64
-            if r.cells[cidx].hash == h && r.cells[cidx].node == node {
+            if r.cells[cidx].hash == h && registry_cell_eq(r, cidx, node) {
                 let found_addr: u64 = r.cells[cidx].addr
                 // Promote hit to slot 0 (most recently used).
                 let j: u64 = k
@@ -138,10 +220,15 @@ priv fn Registry.find(mut r: Registry, node: BuilderNode, h: u64) -> Option<u64>
 }
 
 /// Rehash the bounded MRU table to a larger bucket count (`new_size <= max_table_size`).
+@cold
+@overflow(wrap)
 priv fn Registry.grow_mru(mut r: Registry, new_size: u64) {
+    let new_mask: u64 = pow2_mask(new_size)
     let new_slots: Vec<u64> = Vec.filled(new_size * r.mru_size, 0u64)
-    for i in 0u64..r.cells.len() {
-        let bucket: u64 = r.cells[i].hash % new_size
+    let clen: u64 = r.cells.len()
+    for i in 0u64..clen {
+        let h: u64 = r.cells[i].hash
+        let bucket: u64 = if new_mask != 0u64 { h & new_mask } else { h % new_size }
         let base: u64 = bucket * r.mru_size
         let k: u64 = 0u64
         while k < r.mru_size {
@@ -154,14 +241,18 @@ priv fn Registry.grow_mru(mut r: Registry, new_size: u64) {
     }
     r.slots = move new_slots
     r.table_size = new_size
+    r.table_mask = new_mask
 }
 
 /// Double the exact linear-probing table size (always power of 2).
+@cold
+@overflow(wrap)
 priv fn Registry.grow_exact(mut r: Registry) {
     let new_size: u64 = r.table_size * 2u64
     let mask: u64 = new_size - 1u64
     let new_slots: Vec<u64> = Vec.filled(new_size, 0u64)
-    for i in 0u64..r.cells.len() {
+    let clen: u64 = r.cells.len()
+    for i in 0u64..clen {
         let pos: u64 = r.cells[i].hash & mask
         while new_slots[pos] != 0u64 {
             pos = (pos + 1u64) & mask
@@ -170,23 +261,59 @@ priv fn Registry.grow_exact(mut r: Registry) {
     }
     r.slots = move new_slots
     r.table_size = new_size
+    r.table_mask = mask
+}
+
+/// Build a `RegistryCell` from a borrowed `BuilderNode`.
+@inline
+priv fn make_registry_cell(node: BuilderNode, h: u64, addr: u64, extra_idx: u32) -> RegistryCell {
+    let nt: u64 = node.trans.len()
+    let t0: Transition = if nt > 0u64 {
+        node.trans[0u64]
+    } else {
+        Transition.new(0u8, Output.zero(), 0u64)
+    }
+    RegistryCell {
+        addr,
+        hash: h,
+        final_output: node.final_output.value(),
+        extra_idx,
+        trans_len: nt.to_u16(),
+        is_final: node.is_final,
+        t0,
+    }
 }
 
 /// Insert a newly compiled `(node, addr)` into the registry (evicting LRU in bounded mode).
-priv fn Registry.insert(mut r: Registry, move node: BuilderNode, h: u64, addr: u64) {
+/// Reuses evicted `extra` transition buffers and avoids heap allocation for `<= 1`-transition nodes.
+@overflow(wrap)
+priv fn Registry.insert(mut r: Registry, node: BuilderNode, h: u64, addr: u64) {
     if r.table_size == 0u64 {
         return
     }
+    let nt: u64 = node.trans.len()
     if r.exact {
         if (r.cells.len() + 1u64) * 10u64 >= r.table_size * 7u64 {
             r.grow_exact()
         }
-        let mask: u64 = r.table_size - 1u64
+        let mask: u64 = r.table_mask
         let pos: u64 = h & mask
         while r.slots[pos] != 0u64 {
             pos = (pos + 1u64) & mask
         }
-        r.cells.push(RegistryCell { addr, hash: h, node })
+        let ex_id: u32 = if nt > 1u64 {
+            let ex: Vec<Transition> = Vec.with_capacity(nt - 1u64)
+            let k: u64 = 1u64
+            while k < nt {
+                ex.push(node.trans[k])
+                k += 1u64
+            }
+            r.extra.push(move ex)
+            r.extra.len().to_u32()
+        } else {
+            0u32
+        }
+        r.cells.push(make_registry_cell(node, h, addr, ex_id))
         r.slots[pos] = r.cells.len()
         return
     }
@@ -195,165 +322,249 @@ priv fn Registry.insert(mut r: Registry, move node: BuilderNode, h: u64, addr: u
         let capped: u64 = if next_size > r.max_table_size { r.max_table_size } else { next_size }
         r.grow_mru(capped)
     }
-    let bucket: u64 = h % r.table_size
-    let base: u64 = bucket * r.mru_size
+    let bucket: u64 = if r.table_mask != 0u64 { h & r.table_mask } else { h % r.table_size }
+    let base: u64 = if r.mru_size == 2u64 { bucket << 1u64 } else { bucket * r.mru_size }
     let last_slot: u64 = base + r.mru_size - 1u64
     let evicted: u64 = r.slots[last_slot]
     let id: u64 = if evicted == 0u64 {
-        r.cells.push(RegistryCell { addr, hash: h, node })
+        let ex_id: u32 = if nt > 1u64 {
+            let ex: Vec<Transition> = Vec.with_capacity(nt - 1u64)
+            let k: u64 = 1u64
+            while k < nt {
+                ex.push(node.trans[k])
+                k += 1u64
+            }
+            r.extra.push(move ex)
+            r.extra.len().to_u32()
+        } else {
+            0u32
+        }
+        r.cells.push(make_registry_cell(node, h, addr, ex_id))
         r.cells.len()
     } else {
         let cidx: u64 = evicted - 1u64
-        r.cells[cidx] = RegistryCell { addr, hash: h, node }
+        let prev_ex: u32 = r.cells[cidx].extra_idx
+        let ex_id: u32 = if nt > 1u64 {
+            if prev_ex != 0u32 {
+                let ei: u64 = (prev_ex - 1u32).to_u64()
+                r.extra[ei].clear()
+                let k: u64 = 1u64
+                while k < nt {
+                    r.extra[ei].push(node.trans[k])
+                    k += 1u64
+                }
+                prev_ex
+            } else {
+                let ex: Vec<Transition> = Vec.with_capacity(nt - 1u64)
+                let k: u64 = 1u64
+                while k < nt {
+                    ex.push(node.trans[k])
+                    k += 1u64
+                }
+                r.extra.push(move ex)
+                r.extra.len().to_u32()
+            }
+        } else {
+            prev_ex
+        }
+        r.cells[cidx] = make_registry_cell(node, h, addr, ex_id)
         evicted
     }
-    // Shift bucket right and place newly inserted entry at MRU position 0.
-    let j: u64 = r.mru_size - 1u64
-    while j > 0u64 {
-        r.slots[base + j] = r.slots[base + j - 1u64]
-        j -= 1u64
+    if r.mru_size == 2u64 {
+        r.slots[base + 1u64] = r.slots[base]
+        r.slots[base] = id
+    } else {
+        // Shift bucket right and place newly inserted entry at MRU position 0.
+        let j: u64 = r.mru_size - 1u64
+        while j > 0u64 {
+            r.slots[base + j] = r.slots[base + j - 1u64]
+            j -= 1u64
+        }
+        r.slots[base] = id
     }
-    r.slots[base] = id
 }
 
-/// Pending last outgoing edge of an unfinished node on the active key frontier.
-@derive(Copy, Eq)
-priv struct LastTransition {
-    priv inp: u8,
-    priv out: Output,
-}
-
-/// Single frame on the unfinished node stack.
+/// Single reusable frame on the unfinished node stack (avoids per-key `Vec<Transition>` allocs).
 priv struct UnfinishedFrame {
     priv node: BuilderNode,
-    priv last: Option<LastTransition>,
+    priv has_last: bool,
+    priv last_inp: u8,
+    priv last_out: u64,
 }
 
 /// Freeze the pending `last` edge with its compiled destination `addr` into `node.trans`.
+@inline
 priv fn UnfinishedFrame.freeze_last(mut f: UnfinishedFrame, addr: u64) {
-    if f.last is .Some(lt) {
-        f.node.trans.push(Transition.new(lt.inp, lt.out, addr))
-        f.last = .None
+    if f.has_last {
+        f.node.trans.push(Transition.new(f.last_inp, Output.new(f.last_out), addr))
+        f.has_last = false
     }
 }
 
 /// Push `prefix` output downward onto all existing outputs of this unfinished node.
-priv fn UnfinishedFrame.add_output_prefix(mut f: UnfinishedFrame, prefix: Output) {
+@overflow(wrap)
+@inline
+priv fn UnfinishedFrame.add_output_prefix(mut f: UnfinishedFrame, prefix: u64) {
     if f.node.is_final {
-        f.node.final_output = prefix.cat(f.node.final_output)
+        f.node.final_output = Output.new(prefix + f.node.final_output.value())
     }
-    for i in 0u64..f.node.trans.len() {
+    let nt: u64 = f.node.trans.len()
+    let i: u64 = 0u64
+    while i < nt {
         let cur: Transition = f.node.trans[i]
-        f.node.trans[i] = Transition.new(cur.inp, prefix.cat(cur.out), cur.addr)
+        f.node.trans[i] = Transition.new(cur.inp, Output.new(prefix + cur.out.value()), cur.addr)
+        i += 1u64
     }
-    if f.last is .Some(lt) {
-        f.last = .Some(LastTransition { inp: lt.inp, out: prefix.cat(lt.out) })
+    if f.has_last {
+        f.last_out = prefix + f.last_out
     }
 }
 
-/// Stack of unfinished states along the most recently inserted key.
+/// Cursor-based reusable stack of unfinished states along the most recently inserted key.
+/// Active frames occupy `stack[0..depth]`; popped frames keep their `Vec<Transition>` capacity.
 priv struct UnfinishedNodes {
     priv stack: Vec<UnfinishedFrame>,
+    priv depth: u64,
 }
 
 priv fn UnfinishedNodes.new() -> UnfinishedNodes {
     let stack: Vec<UnfinishedFrame> = Vec.with_capacity(64u64)
-    stack.push(UnfinishedFrame { node: BuilderNode.with_final(false), last: .None })
-    UnfinishedNodes { stack }
+    stack.push(UnfinishedFrame {
+        node: BuilderNode.with_final(false),
+        has_last: false,
+        last_inp: 0u8,
+        last_out: 0u64,
+    })
+    UnfinishedNodes { stack, depth: 1u64 }
 }
 
-priv fn UnfinishedNodes.len(u: UnfinishedNodes) -> u64 {
-    u.stack.len()
+@inline
+priv fn UnfinishedNodes.push_reused(
+    mut u: UnfinishedNodes,
+    is_final: bool,
+    has_last: bool,
+    last_inp: u8,
+    last_out: u64,
+) {
+    let d: u64 = u.depth
+    if d < u.stack.len() {
+        u.stack[d].node.is_final = is_final
+        u.stack[d].node.final_output = Output.zero()
+        u.stack[d].node.trans.clear()
+        u.stack[d].has_last = has_last
+        u.stack[d].last_inp = last_inp
+        u.stack[d].last_out = last_out
+    } else {
+        u.stack.push(UnfinishedFrame {
+            node: BuilderNode.with_final(is_final),
+            has_last,
+            last_inp,
+            last_out,
+        })
+    }
+    u.depth = d + 1u64
 }
 
-priv fn UnfinishedNodes.push_empty(mut u: UnfinishedNodes, is_final: bool) {
-    u.stack.push(UnfinishedFrame { node: BuilderNode.with_final(is_final), last: .None })
-}
-
+@inline
 priv fn UnfinishedNodes.set_root_output(mut u: UnfinishedNodes, out: Output) {
     u.stack[0u64].node.is_final = true
     u.stack[0u64].node.final_output = out
 }
 
-priv fn UnfinishedNodes.pop_freeze(mut u: UnfinishedNodes, addr: u64) -> BuilderNode {
-    let frame: UnfinishedFrame = try { u.stack.pop()? } catch {
-        std.NotFound => return BuilderNode.new()
-    }
-    if addr != NONE_ADDRESS {
-        frame.freeze_last(addr)
-    }
-    frame.node
-}
-
+@inline
 priv fn UnfinishedNodes.top_last_freeze(mut u: UnfinishedNodes, addr: u64) {
-    if !u.stack.is_empty() && addr != NONE_ADDRESS {
-        let last: u64 = u.stack.len() - 1u64
+    if u.depth > 0u64 && addr != NONE_ADDRESS {
+        let last: u64 = u.depth - 1u64
         u.stack[last].freeze_last(addr)
     }
 }
 
-priv fn UnfinishedNodes.find_common_prefix(u: UnfinishedNodes, bs: [u8]) -> u64 {
-    let i: u64 = 0u64
-    while i < bs.len() && i < u.stack.len() {
-        match u.stack[i].last {
-            .Some(lt) if lt.inp == bs[i] => {
-                i += 1u64
-            }
-            _ => break,
-        }
-    }
-    i
-}
-
-/// Find the longest shared prefix with the previous key while pushing output prefixes down
-/// so that `out(prefix) + out(suffix) == val` holds for every previously inserted key.
-priv fn UnfinishedNodes.find_common_prefix_and_set_output(
+/// Push output prefixes along the already-verified shared prefix `[0..prefix_len)`.
+@overflow(wrap)
+@inline
+priv fn UnfinishedNodes.push_output_prefix_along(
     mut u: UnfinishedNodes,
-    bs: [u8],
-    init_out: Output,
-) -> (u64, Output) {
+    prefix_len: u64,
+    init_out: u64,
+) -> u64 {
+    let out: u64 = init_out
     let i: u64 = 0u64
-    let out: Output = init_out
-    while i < bs.len() && i < u.stack.len() {
-        let matched: bool = false
-        let add_prefix: Output = Output.zero()
-        match u.stack[i].last {
-            .Some(lt) if lt.inp == bs[i] => {
-                let common_pre: Output = lt.out.prefix(out)
-                add_prefix = lt.out.sub(common_pre)
-                out = out.sub(common_pre)
-                u.stack[i].last = .Some(LastTransition { inp: lt.inp, out: common_pre })
-                matched = true
-            }
-            _ => {}
-        }
-        if !matched {
-            break
-        }
+    while i < prefix_len {
+        let lo: u64 = u.stack[i].last_out
+        let common_pre: u64 = if lo <= out { lo } else { out }
+        let add_prefix: u64 = lo - common_pre
+        out = out - common_pre
+        u.stack[i].last_out = common_pre
         i += 1u64
-        if !add_prefix.is_zero() && i < u.stack.len() {
+        if add_prefix != 0u64 && i < u.depth {
             u.stack[i].add_output_prefix(add_prefix)
         }
     }
-    (i, out)
+    out
 }
 
-/// Attach remaining suffix bytes of the new key to the unfinished stack.
-priv fn UnfinishedNodes.add_suffix(mut u: UnfinishedNodes, bs: [u8], from: u64, out: Output) {
-    if from >= bs.len() {
+/// Attach remaining suffix bytes of the new key to the unfinished stack (reusing frame buffers).
+@overflow(wrap)
+@inline
+priv fn UnfinishedNodes.add_suffix(mut u: UnfinishedNodes, bs: [u8], from: u64, out: u64) {
+    let n: u64 = bs.len()
+    if from >= n {
         return
     }
-    let last_idx: u64 = u.stack.len() - 1u64
-    u.stack[last_idx].last = .Some(LastTransition { inp: bs[from], out })
+    let last_idx: u64 = u.depth - 1u64
+    u.stack[last_idx].has_last = true
+    u.stack[last_idx].last_inp = bs[from]
+    u.stack[last_idx].last_out = out
     let i: u64 = from + 1u64
-    while i < bs.len() {
-        u.stack.push(UnfinishedFrame {
-            node: BuilderNode.new(),
-            last: .Some(LastTransition { inp: bs[i], out: Output.zero() }),
-        })
+    while i < n {
+        u.push_reused(false, true, bs[i], 0u64)
         i += 1u64
     }
-    u.push_empty(true)
+    u.push_reused(true, false, 0u8, 0u64)
+}
+
+/// Cold error path reconstructing the previous key from `unfinished.stack` on out-of-order input.
+@cold
+priv fn fail_out_of_order(u: UnfinishedNodes, bs: [u8]) fails { Error } {
+    let prev_len: u64 = if u.depth > 0u64 { u.depth - 1u64 } else { 0u64 }
+    let prev: Vec<u8> = Vec.with_capacity(prev_len)
+    for k in 0u64..prev_len {
+        prev.push(u.stack[k].last_inp)
+    }
+    fail .OutOfOrder {
+        previous: move prev,
+        got: bs.to_vec(),
+    }
+}
+
+/// Cold error path on duplicate key insertion.
+@cold
+priv fn fail_duplicate_key(bs: [u8]) fails { Error } {
+    fail .DuplicateKey { got: bs.to_vec() }
+}
+
+/// Compile a borrowed finished `BuilderNode` into `buf` with registry deduplication.
+@overflow(wrap)
+@inline
+priv fn compile_node_borrowed(
+    mut buf: std.bytes.Bytes,
+    mut registry: Registry,
+    mut last_addr: u64,
+    node: BuilderNode,
+) -> u64 {
+    if node.is_canonical_empty_final() {
+        return EMPTY_ADDRESS
+    }
+    let h: u64 = hash_builder_node(node)
+    if registry.find(node, h) is .Some(existing_addr) {
+        return existing_addr
+    }
+    let start_addr: u64 = buf.len()
+    node.compile_to(mut buf, last_addr, start_addr)
+    let end_addr: u64 = buf.len() - 1u64
+    last_addr = end_addr
+    registry.insert(node, h, end_addr)
+    end_addr
 }
 
 /// Low-level incremental builder for a compressed finite state transducer in binary v3 format.
@@ -362,7 +573,6 @@ pub struct RawBuilder {
     priv unfinished: UnfinishedNodes,
     priv registry: Registry,
     priv has_last: bool,
-    priv last_key: Vec<u8>,
     priv last_addr: u64,
     priv count: u64,
 }
@@ -387,7 +597,6 @@ pub fn RawBuilder.with_registry(fst_type: u64, table_size: u64, mru_size: u64) -
         unfinished: UnfinishedNodes.new(),
         registry: Registry.new(table_size, mru_size),
         has_last: false,
-        last_key: Vec.with_capacity(32u64),
         last_addr: NONE_ADDRESS,
         count: 0u64,
     }
@@ -403,83 +612,78 @@ pub fn RawBuilder.new_minimal(fst_type: u64) -> RawBuilder {
         unfinished: UnfinishedNodes.new(),
         registry: Registry.new_exact(),
         has_last: false,
-        last_key: Vec.with_capacity(32u64),
         last_addr: NONE_ADDRESS,
         count: 0u64,
     }
 }
 
-/// Validate lexicographic ordering (and optional duplicate rejection) against the previous key.
-priv fn RawBuilder.check_last_key(mut b: RawBuilder, bs: [u8], check_dupe: bool) fails { Error } {
-    if b.has_last {
-        let ord: Ordering = std.bytes.cmp(bs, b.last_key.view_of())
-        if ord == .Equal {
-            if check_dupe {
-                fail .DuplicateKey { got: clone_slice_bytes(bs) }
-            }
-            return
-        }
-        if ord == .Less {
-            fail .OutOfOrder {
-                previous: b.last_key.clone(),
-                got: clone_slice_bytes(bs),
-            }
-        }
-        b.last_key.clear()
-        b.last_key.push_bytes(bs)
-    } else {
-        b.has_last = true
-        b.last_key.clear()
-        b.last_key.push_bytes(bs)
-    }
-}
-
-/// Compile a single finished `BuilderNode`, returning its deduplicated or freshly written address.
-priv fn RawBuilder.compile_node(mut b: RawBuilder, move node: BuilderNode) -> u64 {
-    if node.is_canonical_empty_final() {
-        return EMPTY_ADDRESS
-    }
-    let h: u64 = hash_builder_node(node)
-    if b.registry.find(node, h) is .Some(existing_addr) {
-        return existing_addr
-    }
-    let start_addr: u64 = b.buf.len()
-    node.compile_to(mut b.buf, b.last_addr, start_addr)
-    let end_addr: u64 = b.buf.len() - 1u64
-    b.last_addr = end_addr
-    b.registry.insert(move node, h, end_addr)
-    end_addr
-}
-
 /// Compile and freeze unfinished states down to stack depth `istate`.
+@overflow(wrap)
+@inline
 priv fn RawBuilder.compile_from(mut b: RawBuilder, istate: u64) {
     let addr: u64 = NONE_ADDRESS
-    while istate + 1u64 < b.unfinished.len() {
-        let node: BuilderNode = b.unfinished.pop_freeze(addr)
-        addr = b.compile_node(move node)
+    while istate + 1u64 < b.unfinished.depth {
+        let idx: u64 = b.unfinished.depth - 1u64
+        b.unfinished.depth = idx
+        if addr != NONE_ADDRESS {
+            b.unfinished.stack[idx].freeze_last(addr)
+        }
+        addr = compile_node_borrowed(mut b.buf, mut b.registry, mut b.last_addr, b.unfinished.stack[idx].node)
     }
     b.unfinished.top_last_freeze(addr)
 }
 
-/// Core insertion routine for both `add` (`has_out == false`) and `insert` (`has_out == true`).
-priv fn RawBuilder.insert_output(mut b: RawBuilder, bs: [u8], has_out: bool, val: Output) {
-    if bs.is_empty() {
-        b.count = 1u64
-        b.unfinished.set_root_output(if has_out { val } else { Output.zero() })
-        return
-    }
+/// Single-pass ordering check + common-prefix detection + insertion for both `add` and `insert`.
+/// Never mutates builder state if ordering/duplication fails.
+@overflow(wrap)
+priv fn RawBuilder.insert_checked(
+    mut b: RawBuilder,
+    bs: [u8],
+    check_dupe: bool,
+    has_out: bool,
+    val: u64,
+) fails { Error } {
+    let n: u64 = bs.len()
     let prefix_len: u64 = 0u64
-    let rem_out: Output = Output.zero()
-    if has_out {
-        let pair: (u64, Output) = b.unfinished.find_common_prefix_and_set_output(bs, val)
-        prefix_len = pair.0
-        rem_out = pair.1
+    if b.has_last {
+        let prev_len: u64 = b.unfinished.depth - 1u64
+        let min_len: u64 = if n < prev_len { n } else { prev_len }
+        let i: u64 = 0u64
+        while i < min_len {
+            let pb: u8 = b.unfinished.stack[i].last_inp
+            let cb: u8 = bs[i]
+            if cb != pb {
+                if cb < pb {
+                    fail_out_of_order(b.unfinished, bs)?
+                }
+                break
+            }
+            i += 1u64
+        }
+        if i == min_len {
+            if n == prev_len {
+                if check_dupe {
+                    fail_duplicate_key(bs)?
+                }
+                return
+            }
+            if n < prev_len {
+                fail_out_of_order(b.unfinished, bs)?
+            }
+        }
+        prefix_len = i
     } else {
-        prefix_len = b.unfinished.find_common_prefix(bs)
+        b.has_last = true
+        if n == 0u64 {
+            b.count = 1u64
+            b.unfinished.set_root_output(if has_out { Output.new(val) } else { Output.zero() })
+            return
+        }
     }
-    if prefix_len == bs.len() {
-        // Identical duplicate key with zero output (set `add` semantics): no-op.
-        return
+    let rem_out: u64 = if has_out {
+        b.unfinished.push_output_prefix_along(prefix_len, val)
+    } else {
+        0u64
     }
     b.count += 1u64
     b.compile_from(prefix_len)
@@ -488,28 +692,30 @@ priv fn RawBuilder.insert_output(mut b: RawBuilder, bs: [u8], has_out: bool, val
 
 /// Add a byte key with zero output (set semantics: consecutive duplicate keys are ignored;
 /// out-of-order keys fail with `Error.OutOfOrder`).
+@inline
 pub fn RawBuilder.add(mut b: RawBuilder, key: [u8]) fails { Error } {
-    b.check_last_key(key, false)?
-    b.insert_output(key, false, Output.zero())
+    b.insert_checked(key, false, false, 0u64)?
 }
 
 /// Add a UTF-8 string key with zero output (set semantics).
+@inline
 pub fn RawBuilder.add_str(mut b: RawBuilder, key: str) fails { Error } {
     let bs: [u8] = key
-    b.add(bs)?
+    b.insert_checked(bs, false, false, 0u64)?
 }
 
 /// Insert a byte key and `u64` output value in strictly increasing lexicographic order.
 /// Fails with `Error.OutOfOrder` or `Error.DuplicateKey` if ordering is violated.
+@inline
 pub fn RawBuilder.insert(mut b: RawBuilder, key: [u8], val: u64) fails { Error } {
-    b.check_last_key(key, true)?
-    b.insert_output(key, true, Output.new(val))
+    b.insert_checked(key, true, true, val)?
 }
 
 /// Insert a UTF-8 string key and `u64` output value in strictly increasing lexicographic order.
+@inline
 pub fn RawBuilder.insert_str(mut b: RawBuilder, key: str, val: u64) fails { Error } {
     let bs: [u8] = key
-    b.insert(bs, val)?
+    b.insert_checked(bs, true, true, val)?
 }
 
 /// Number of unique keys inserted so far.
@@ -525,8 +731,7 @@ pub fn RawBuilder.bytes_written(b: RawBuilder) -> u64 {
 /// Finalize the FST, append the footer (`len`, `root_addr`, masked CRC32C), and return raw bytes.
 pub fn RawBuilder.finish(move b: RawBuilder) -> Vec<u8> {
     b.compile_from(0u64)
-    let root_node: BuilderNode = b.unfinished.pop_freeze(NONE_ADDRESS)
-    let root_addr: u64 = b.compile_node(move root_node)
+    let root_addr: u64 = compile_node_borrowed(mut b.buf, mut b.registry, mut b.last_addr, b.unfinished.stack[0u64].node)
     b.buf.push_u64_le(b.count)
     b.buf.push_u64_le(root_addr)
     let checksum: u32 = compute_masked_checksum(b.buf.view_of())
@@ -538,15 +743,14 @@ pub fn RawBuilder.finish(move b: RawBuilder) -> Vec<u8> {
 pub fn RawBuilder.into_fst(move b: RawBuilder) -> RawFst {
     let count: u64 = b.count
     b.compile_from(0u64)
-    let root_node: BuilderNode = b.unfinished.pop_freeze(NONE_ADDRESS)
-    let root_addr: u64 = b.compile_node(move root_node)
+    let root_addr: u64 = compile_node_borrowed(mut b.buf, mut b.registry, mut b.last_addr, b.unfinished.stack[0u64].node)
     b.buf.push_u64_le(count)
     b.buf.push_u64_le(root_addr)
     let checksum: u32 = compute_masked_checksum(b.buf.view_of())
     b.buf.push_u32_le(checksum)
     let fst_type: u64 = std.bytes.load_u64_le(b.buf.view_of(), 8u64)
     let data: Vec<u8> = std.bytes.Bytes.into_vec(move b.buf)
-    raw_fst_from_parts(move data, VERSION, root_addr, fst_type, count, .Some(checksum))
+    raw_fst_from_parts(move data, VERSION, root_addr, fst_type, count, .Some(checksum), true)
 }
 
 /// High-level incremental builder for a compressed key-to-`u64` `FstMap`.

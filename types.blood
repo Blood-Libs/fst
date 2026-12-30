@@ -109,12 +109,14 @@ pub fn Output.prefix(a: Output, b: Output) -> Output {
 }
 
 /// Concatenate (add) two outputs during FST construction (guaranteed not to overflow).
+@overflow(wrap)
 @inline
 pub fn Output.cat(a: Output, b: Output) -> Output {
     Output { val: a.val + b.val }
 }
 
 /// Checked addition of two outputs for trap-free decoding of untrusted bytes.
+@overflow(wrap)
 @inline
 pub fn Output.cat_checked(a: Output, b: Output) -> Option<Output> {
     if b.val > std.u64.MAX - a.val {
@@ -125,6 +127,7 @@ pub fn Output.cat_checked(a: Output, b: Output) -> Option<Output> {
 }
 
 /// Subtract `b` from `a` (requires `a >= b`, guaranteed by `prefix` monotonicity).
+@overflow(wrap)
 @inline
 pub fn Output.sub(a: Output, b: Output) -> Output requires a.val >= b.val {
     Output { val: a.val - b.val }
@@ -170,6 +173,7 @@ pub struct Entry {
 }
 
 /// Construct an `Entry`.
+@inline
 pub fn Entry.new(move key: Vec<u8>, value: u64) -> Entry {
     Entry { key, value }
 }
@@ -194,6 +198,7 @@ pub struct OpEntry {
 }
 
 /// Construct an `OpEntry`.
+@inline
 pub fn OpEntry.new(move key: Vec<u8>, move values: Vec<IndexedValue>) -> OpEntry {
     OpEntry { key, values }
 }
@@ -237,6 +242,7 @@ pub fn Bound.excluded_str(s: str) -> Bound {
 }
 
 /// True iff `inp` exceeds this upper bound.
+@inline
 pub fn Bound.exceeded_by(b: Bound, inp: [u8]) -> bool {
     match b {
         .Unbounded => false,
@@ -246,6 +252,7 @@ pub fn Bound.exceeded_by(b: Bound, inp: [u8]) -> bool {
 }
 
 /// True iff this bound is unbounded or specifies an empty byte slice.
+@inline
 pub fn Bound.is_empty(b: Bound) -> bool {
     match b {
         .Unbounded => true,
@@ -255,6 +262,7 @@ pub fn Bound.is_empty(b: Bound) -> bool {
 }
 
 /// True unless this bound is `Bound.Excluded`.
+@inline
 pub fn Bound.is_inclusive(b: Bound) -> bool {
     match b {
         .Excluded(_) => false,
@@ -264,10 +272,7 @@ pub fn Bound.is_inclusive(b: Bound) -> bool {
 }
 
 /// Copy a `[u8]` slice into an owned `Vec<u8>`.
+@inline
 priv fn clone_slice_bytes(bs: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(bs.len())
-    for i in 0u64..bs.len() {
-        out.push(bs[i])
-    }
-    out
+    bs.to_vec()
 }

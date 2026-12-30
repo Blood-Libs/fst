@@ -36,6 +36,8 @@ pub fn BuilderNode.is_canonical_empty_final(n: BuilderNode) -> bool {
 /// Compile `node` in BurntSushi/fst v3 compact format into `out`.
 /// `last_addr` is the address of the immediately preceding compiled node;
 /// `start_addr` is `out.len()` before writing this node.
+@overflow(wrap)
+@inline
 pub fn BuilderNode.compile_to(
     node: BuilderNode,
     mut out: std.bytes.Bytes,
@@ -58,6 +60,8 @@ pub fn BuilderNode.compile_to(
 }
 
 /// Compile a `OneTransNext` state (`0b11_xxxxxx`): 1 byte for common inputs, 2 bytes otherwise.
+@overflow(wrap)
+@inline
 priv fn compile_one_trans_next(mut out: std.bytes.Bytes, inp: u8) {
     let cidx: u8 = common_idx(inp, 0x3fu8)
     let state: u8 = 0xc0u8 | cidx
@@ -68,6 +72,8 @@ priv fn compile_one_trans_next(mut out: std.bytes.Bytes, inp: u8) {
 }
 
 /// Compile a `OneTrans` state (`0b10_xxxxxx`).
+@overflow(wrap)
+@inline
 priv fn compile_one_trans(mut out: std.bytes.Bytes, start_addr: u64, trans: Transition) {
     let oval: u64 = trans.out.value()
     let osize: u8 = if oval == 0u64 { 0u8 } else { pack_uint(mut out, oval) }
@@ -82,6 +88,7 @@ priv fn compile_one_trans(mut out: std.bytes.Bytes, start_addr: u64, trans: Tran
 }
 
 /// Compile an `AnyTrans` state (`0b0f_xxxxxx`), emitting a 256-byte jump index when `ntrans > 32`.
+@overflow(wrap)
 priv fn compile_any_trans(
     node: BuilderNode,
     mut out: std.bytes.Bytes,
@@ -142,9 +149,7 @@ priv fn compile_any_trans(
         for i in 0u64..ntrans {
             idx_table[node.trans[i].inp.to_u64()] = i.to_u8()
         }
-        for b in 0u64..256u64 {
-            out.push_byte(idx_table[b])
-        }
+        out.push_bytes(idx_table)
     }
 
     // 5. PackSizes byte.
@@ -236,6 +241,8 @@ pub fn Node.byte_len(n: Node) -> u64 {
 
 /// Decode a `Node` at `addr` from `data`, validating every byte offset and pack size.
 /// Never traps on arbitrary or corrupted `data`.
+@overflow(wrap)
+@inline
 pub fn Node.decode_checked(version: u64, addr: u64, data: [u8]) -> Option<Node> {
     if version == 0u64 || version > VERSION {
         return .None
@@ -265,9 +272,9 @@ pub fn Node.decode_checked(version: u64, addr: u64, data: [u8]) -> Option<Node> 
     let tag: u8 = (state & 0xc0u8) >> 6
     if tag == 3u8 {
         // StateOneTransNext: [optional inp] [state]
-        let cb: Option<u8> = common_input(state & 0x3fu8)
-        let has_cb: bool = cb.is_some()
-        let cb_val: u8 = cb ?? 0u8
+        let cidx: u8 = state & 0x3fu8
+        let has_cb: bool = cidx != 0u8
+        let cb_val: u8 = if has_cb { COMMON_INPUTS_INV[(cidx - 1u8).to_u64()] } else { 0u8 }
         let inp_len: u64 = if has_cb { 0u64 } else { 1u64 }
         if addr < HEADER_SIZE + inp_len {
             return .None
@@ -295,9 +302,9 @@ pub fn Node.decode_checked(version: u64, addr: u64, data: [u8]) -> Option<Node> 
     }
     if tag == 2u8 {
         // StateOneTrans: [opt out] [delta] [pack_sizes] [opt inp] [state]
-        let cb: Option<u8> = common_input(state & 0x3fu8)
-        let has_cb: bool = cb.is_some()
-        let cb_val: u8 = cb ?? 0u8
+        let cidx: u8 = state & 0x3fu8
+        let has_cb: bool = cidx != 0u8
+        let cb_val: u8 = if has_cb { COMMON_INPUTS_INV[(cidx - 1u8).to_u64()] } else { 0u8 }
         let inp_len: u64 = if has_cb { 0u64 } else { 1u64 }
         let hdr_before: u64 = inp_len + 1u64
         if addr < HEADER_SIZE + hdr_before {
@@ -368,8 +375,7 @@ pub fn Node.decode_checked(version: u64, addr: u64, data: [u8]) -> Option<Node> 
     }
     let end_addr: u64 = addr - total_before
     let final_out: Output = if is_final && osize > 0u64 {
-        let .Some(fv) = unpack_uint_checked(data, end_addr, osize) else { return .None }
-        Output.new(fv)
+        Output.new(unpack_uint_fast(data, end_addr, osize))
     } else {
         Output.zero()
     }
@@ -391,6 +397,7 @@ pub fn Node.decode_checked(version: u64, addr: u64, data: [u8]) -> Option<Node> 
 }
 
 /// Read the input byte of transition `i` (`0 <= i < n.len()`), returning `.None` if invalid.
+@overflow(wrap)
 @inline
 pub fn Node.input_checked(n: Node, data: [u8], i: u64) -> Option<u8> {
     let nt: u64 = n.ntrans.to_u64()
@@ -399,14 +406,7 @@ pub fn Node.input_checked(n: Node, data: [u8], i: u64) -> Option<u8> {
     }
     match n.kind {
         .EmptyFinal => .None,
-        .OneTransNext => if n.has_common {
-            .Some(n.common_byte)
-        } else if n.start > 0u64 && n.start - 1u64 < data.len() {
-            .Some(data[n.start - 1u64])
-        } else {
-            .None
-        },
-        .OneTrans => if n.has_common {
+        .OneTransNext | .OneTrans => if n.has_common {
             .Some(n.common_byte)
         } else if n.start > 0u64 && n.start - 1u64 < data.len() {
             .Some(data[n.start - 1u64])
@@ -426,6 +426,7 @@ pub fn Node.input_checked(n: Node, data: [u8], i: u64) -> Option<u8> {
 }
 
 /// Read the target compiled address of transition `i`, returning `.None` if corrupt/out-of-bounds.
+@overflow(wrap)
 @inline
 pub fn Node.transition_addr_checked(n: Node, data: [u8], i: u64) -> Option<u64> {
     let nt: u64 = n.ntrans.to_u64()
@@ -461,6 +462,7 @@ pub fn Node.transition_addr_checked(n: Node, data: [u8], i: u64) -> Option<u64> 
 }
 
 /// Read the output value of transition `i`, returning `.None` if corrupt/out-of-bounds.
+@overflow(wrap)
 @inline
 pub fn Node.transition_output_checked(n: Node, data: [u8], i: u64) -> Option<Output> {
     let nt: u64 = n.ntrans.to_u64()
@@ -500,27 +502,96 @@ pub fn Node.transition_output_checked(n: Node, data: [u8], i: u64) -> Option<Out
 }
 
 /// Read the full `Transition` at index `i`, returning `.None` if corrupt/out-of-bounds.
+@overflow(wrap)
 @inline
 pub fn Node.transition_checked(n: Node, data: [u8], i: u64) -> Option<Transition> {
-    let .Some(inp) = n.input_checked(data, i) else { return .None }
-    let .Some(out) = n.transition_output_checked(data, i) else { return .None }
-    let .Some(addr) = n.transition_addr_checked(data, i) else { return .None }
-    .Some(Transition { inp, out, addr })
+    let nt: u64 = n.ntrans.to_u64()
+    if i >= nt {
+        return .None
+    }
+    match n.kind {
+        .EmptyFinal => .None,
+        .OneTransNext => {
+            let inp: u8 = if n.has_common {
+                n.common_byte
+            } else if n.start > 0u64 && n.start - 1u64 < data.len() {
+                data[n.start - 1u64]
+            } else {
+                return .None
+            }
+            if n.end <= HEADER_SIZE {
+                return .None
+            }
+            .Some(Transition { inp, out: Output.zero(), addr: n.end - 1u64 })
+        },
+        .OneTrans => {
+            let inp: u8 = if n.has_common {
+                n.common_byte
+            } else if n.start > 0u64 && n.start - 1u64 < data.len() {
+                data[n.start - 1u64]
+            } else {
+                return .None
+            }
+            let ts: u64 = n.tsize.to_u64()
+            let os: u64 = n.osize.to_u64()
+            let base: u64 = n.input_len.to_u64() + 1u64 + ts
+            if base > n.start {
+                return .None
+            }
+            let .Some(addr) = unpack_delta_checked(data, n.start - base, ts, n.end) else { return .None }
+            let out: Output = if os == 0u64 {
+                Output.zero()
+            } else {
+                let off_o: u64 = base + os
+                if off_o > n.start { return .None }
+                let .Some(v) = unpack_uint_checked(data, n.start - off_o, os) else { return .None }
+                Output.new(v)
+            }
+            .Some(Transition { inp, out, addr })
+        },
+        .AnyTrans => {
+            let ts: u64 = n.tsize.to_u64()
+            let os: u64 = n.osize.to_u64()
+            let idx_size: u64 = if n.version >= 2u8 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+            let hdr_idx: u64 = n.ntrans_len.to_u64() + 1u64 + idx_size
+            let inp_off: u64 = hdr_idx + i + 1u64
+            if inp_off > n.start { return .None }
+            let inp_at: u64 = n.start - inp_off
+            if inp_at >= data.len() { return .None }
+            let inp: u8 = data[inp_at]
+            let addr_off: u64 = hdr_idx + nt + (i + 1u64) * ts
+            if addr_off > n.start { return .None }
+            let .Some(addr) = unpack_delta_checked(data, n.start - addr_off, ts, n.end) else { return .None }
+            let out: Output = if os == 0u64 {
+                Output.zero()
+            } else {
+                let out_off: u64 = hdr_idx + nt + nt * ts + (i + 1u64) * os
+                if out_off > n.start { return .None }
+                let .Some(v) = unpack_uint_checked(data, n.start - out_off, os) else { return .None }
+                Output.new(v)
+            }
+            .Some(Transition { inp, out, addr })
+        },
+    }
 }
 
 /// Find the transition index matching input byte `b`, or `.None` if no such edge exists.
-/// Uses O(1) direct jump table when `ntrans > 32` (`version >= 2`).
+/// Uses O(1) direct jump table when `ntrans > 32` (`version >= 2`), SIMD `find_byte` for `9..=32`,
+/// and a tight register loop for `<= 8`.
+@overflow(wrap)
 @inline
 pub fn Node.find_input(n: Node, data: [u8], b: u8) -> Option<u64> {
     let nt: u64 = n.ntrans.to_u64()
     match n.kind {
         .EmptyFinal => .None,
-        .OneTransNext => {
-            let .Some(inp) = n.input_checked(data, 0u64) else { return .None }
-            if inp == b { .Some(0u64) } else { .None }
-        },
-        .OneTrans => {
-            let .Some(inp) = n.input_checked(data, 0u64) else { return .None }
+        .OneTransNext | .OneTrans => {
+            let inp: u8 = if n.has_common {
+                n.common_byte
+            } else if n.start > 0u64 && n.start - 1u64 < data.len() {
+                data[n.start - 1u64]
+            } else {
+                return .None
+            }
             if inp == b { .Some(0u64) } else { .None }
         },
         .AnyTrans => {
@@ -550,17 +621,27 @@ pub fn Node.find_input(n: Node, data: [u8], b: u8) -> Option<u64> {
                     return .None
                 }
                 let start: u64 = n.start - offset
-                if start + nt > data.len() {
+                let end_pos: u64 = start + nt
+                if end_pos > data.len() {
                     return .None
                 }
-                let j: u64 = 0u64
-                while j < nt {
-                    if data[start + j] == b {
-                        return .Some(nt - 1u64 - j)
+                if nt > 8u64 {
+                    let hit: u64 = std.bytes.find_byte(data, start, end_pos, b)
+                    if hit < end_pos {
+                        .Some(nt - 1u64 - (hit - start))
+                    } else {
+                        .None
                     }
-                    j += 1u64
+                } else {
+                    let j: u64 = 0u64
+                    while j < nt {
+                        if data[start + j] == b {
+                            return .Some(nt - 1u64 - j)
+                        }
+                        j += 1u64
+                    }
+                    .None
                 }
-                .None
             }
         },
     }
@@ -568,22 +649,44 @@ pub fn Node.find_input(n: Node, data: [u8], b: u8) -> Option<u64> {
 
 /// Find the smallest transition index whose input byte is strictly greater than `b`
 /// (or `n.len()` if no such transition exists).
+@overflow(wrap)
 pub fn Node.first_input_gt(n: Node, data: [u8], b: u8) -> u64 {
     let nt: u64 = n.ntrans.to_u64()
-    let i: u64 = 0u64
-    while i < nt {
-        if n.input_checked(data, i) is .Some(inp) {
-            if inp > b {
-                return i
-            }
-        }
-        i += 1u64
+    if nt == 0u64 {
+        return 0u64
     }
-    nt
+    match n.kind {
+        .EmptyFinal => 0u64,
+        .OneTransNext | .OneTrans => {
+            if n.input_checked(data, 0u64) is .Some(inp) {
+                if inp > b { 0u64 } else { 1u64 }
+            } else {
+                1u64
+            }
+        },
+        .AnyTrans => {
+            let idx_size: u64 = if n.version >= 2u8 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+            let hdr_idx: u64 = n.ntrans_len.to_u64() + 1u64 + idx_size
+            let top_off: u64 = hdr_idx + 1u64
+            if hdr_idx + nt > n.start || n.start - top_off >= data.len() {
+                return nt
+            }
+            let inps_top: u64 = n.start - top_off
+            let i: u64 = 0u64
+            while i < nt {
+                if data[inps_top - i] > b {
+                    return i
+                }
+                i += 1u64
+            }
+            nt
+        },
+    }
 }
 
 /// Validate all reachable nodes, transition bounds, strictly decreasing DAG addresses,
 /// strictly sorted edge labels, and 256-byte jump tables (when present).
+@overflow(wrap)
 priv fn validate_fst_graph(version: u64, root_addr: u64, data: [u8], body_end: u64) fails { Error } {
     if root_addr == EMPTY_ADDRESS {
         return

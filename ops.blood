@@ -11,99 +11,131 @@ pub enum OpKind {
     SymmetricDifference,
 }
 
-/// One participating stream inside an `OpBuilder` / `OpStream`.
+/// One participating stream inside an `OpBuilder` / `OpStream`, holding its current value in place
+/// so key comparisons borrow `stream.current_key()` with zero allocations.
 priv struct OpSource {
     priv fst: RawFst,
     priv stream: RawStream,
+    priv val: u64,
+    priv active: bool,
 }
 
-priv fn OpSource.next(mut src: OpSource) -> Option<Entry> {
-    src.stream.next(src.fst)
+@inline
+priv fn OpSource.new(move fst: RawFst, move stream: RawStream) -> OpSource {
+    OpSource { fst, stream, val: 0u64, active: false }
 }
 
-/// Priority-queue element ordered so `std.BinaryHeap<OpSlot>` acts as a min-heap on `(key, idx)`.
-priv struct OpSlot {
-    priv idx: u64,
-    priv key: Vec<u8>,
-    priv value: u64,
-}
-
-impl Ord for OpSlot {
-    fn cmp(a: Self, b: Self) -> Ordering {
-        // Reverse lexicographic order so BinaryHeap (max-heap) pops the smallest `(key, idx)`.
-        let kord: Ordering = std.bytes.cmp(a.key.view_of(), b.key.view_of())
-        match kord {
-            .Less => .Greater,
-            .Greater => .Less,
-            .Equal => {
-                if a.idx < b.idx {
-                    .Greater
-                } else if a.idx > b.idx {
-                    .Less
-                } else {
-                    .Equal
-                }
-            }
+@inline
+priv fn OpSource.advance(mut src: OpSource) -> bool {
+    match raw_stream_advance_in_place(mut src.stream, src.fst) {
+        .Some(v) => {
+            src.val = v
+            src.active = true
+            true
+        }
+        .None => {
+            src.active = false
+            false
         }
     }
+}
 
-    fn unordered(_v: Self) -> bool {
-        false
+/// True iff active source `a` precedes active source `b` in `(key, source_index)` order.
+@inline
+priv fn op_src_lt(sources: [OpSource], a: u64, b: u64) -> bool {
+    let ord: Ordering = std.bytes.cmp(
+        raw_stream_current_key(sources[a].stream),
+        raw_stream_current_key(sources[b].stream),
+    )
+    ord == .Less || (ord == .Equal && a < b)
+}
+
+/// Restore min-heap invariant upward from `idx`.
+@overflow(wrap)
+priv fn op_heap_sift_up(mut heap: Vec<u64>, sources: [OpSource], start: u64) {
+    let idx: u64 = start
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) >> 1u64
+        if op_src_lt(sources, heap[idx], heap[parent]) {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
     }
 }
 
-/// Min-heap coordinator over `K` ordered `OpSource` streams.
-priv struct StreamHeap {
-    priv sources: Vec<OpSource>,
-    priv heap: std.BinaryHeap<OpSlot>,
-    priv index_offset: u64,
+/// Restore min-heap invariant downward from `start`.
+@overflow(wrap)
+priv fn op_heap_sift_down(mut heap: Vec<u64>, sources: [OpSource], start: u64) {
+    let n: u64 = heap.len()
+    let idx: u64 = start
+    while true {
+        let left: u64 = (idx << 1u64) + 1u64
+        if left >= n {
+            break
+        }
+        let smallest: u64 = left
+        let right: u64 = left + 1u64
+        if right < n && op_src_lt(sources, heap[right], heap[left]) {
+            smallest = right
+        }
+        if op_src_lt(sources, heap[smallest], heap[idx]) {
+            let tmp: u64 = heap[idx]
+            heap[idx] = heap[smallest]
+            heap[smallest] = tmp
+            idx = smallest
+        } else {
+            break
+        }
+    }
 }
 
-priv fn StreamHeap.new(move sources: Vec<OpSource>, index_offset: u64) -> StreamHeap {
-    let sh: StreamHeap = StreamHeap {
+/// Replace the heap root with `src_idx` (if still active) or shrink the heap, restoring heap order.
+@overflow(wrap)
+@inline
+priv fn op_heap_replace_or_pop_root(mut heap: Vec<u64>, sources: [OpSource], src_idx: u64, still_active: bool) {
+    if still_active {
+        heap[0u64] = src_idx
+        op_heap_sift_down(mut heap, sources, 0u64)
+    } else {
+        let last: u64 = try { heap.pop()? } catch { std.NotFound => return }
+        if !heap.is_empty() {
+            heap[0u64] = last
+            op_heap_sift_down(mut heap, sources, 0u64)
+        }
+    }
+}
+
+/// Advance all participating streams to their first entry and build the index min-heap (when `K != 2`).
+@overflow(wrap)
+priv fn op_stream_init(kind: OpKind, move sources: Vec<OpSource>) -> OpStream {
+    let k: u64 = sources.len()
+    for i in 0u64..k {
+        let _ = sources[i].advance()
+    }
+    let heap: Vec<u64> = if k == 2u64 || k == 0u64 {
+        Vec.new<u64>()
+    } else {
+        let h: Vec<u64> = Vec.with_capacity(k)
+        let start_i: u64 = if kind == .Difference { 1u64 } else { 0u64 }
+        for i in start_i..k {
+            if sources[i].active {
+                let pos: u64 = h.len()
+                h.push(i)
+                op_heap_sift_up(mut h, sources.view_of(), pos)
+            }
+        }
+        h
+    }
+    OpStream {
+        kind,
         sources,
-        heap: std.BinaryHeap.with_capacity<OpSlot>(16u64),
-        index_offset,
+        heap,
+        scratch_key: std.bytes.Bytes.new(),
     }
-    let n: u64 = sh.sources.len()
-    for i in 0u64..n {
-        sh.refill(i)
-    }
-    sh
-}
-
-priv fn StreamHeap.refill(mut sh: StreamHeap, src_idx: u64) {
-    if sh.sources[src_idx].next() is .Some(entry) {
-        sh.heap.push(OpSlot {
-            idx: src_idx + sh.index_offset,
-            key: entry.key,
-            value: entry.value,
-        })
-    }
-}
-
-priv fn StreamHeap.pop(mut sh: StreamHeap) -> Option<OpSlot> {
-    sh.heap.pop()
-}
-
-priv fn StreamHeap.pop_if_equal(mut sh: StreamHeap, key: [u8]) -> Option<OpSlot> {
-    let is_eq: bool = match sh.heap.peek_view() {
-        .Some(top) => std.bytes.cmp(top.key.view_of(), key) == .Equal,
-        .None => false,
-    }
-    if is_eq { sh.heap.pop() } else { .None }
-}
-
-priv fn StreamHeap.pop_if_le(mut sh: StreamHeap, key: [u8]) -> Option<OpSlot> {
-    let is_le: bool = match sh.heap.peek_view() {
-        .Some(top) => std.bytes.cmp(top.key.view_of(), key) != .Greater,
-        .None => false,
-    }
-    if is_le { sh.heap.pop() } else { .None }
-}
-
-priv fn StreamHeap.num_sources(sh: StreamHeap) -> u64 {
-    sh.sources.len()
 }
 
 /// Builder that collects multiple `FstMap`, `FstSet`, `RawFst`, or filtered/ranged streams
@@ -120,7 +152,7 @@ pub fn OpBuilder.new() -> OpBuilder {
 /// Push a `RawFst` full stream onto this `OpBuilder`.
 pub fn OpBuilder.push_raw(mut b: OpBuilder, move fst: RawFst) {
     let st: RawStream = fst.stream()
-    b.sources.push(OpSource { fst, stream: move st })
+    b.sources.push(OpSource.new(move fst, move st))
 }
 
 /// Fluent method adding a `RawFst` full stream.
@@ -138,7 +170,7 @@ pub fn OpBuilder.push_raw_filtered(
     move max: Bound,
 ) {
     let st: RawStream = fst.search_range(move aut, move min, move max)
-    b.sources.push(OpSource { fst, stream: move st })
+    b.sources.push(OpSource.new(move fst, move st))
 }
 
 /// Fluent method adding a filtered/ranged `RawFst` stream.
@@ -178,7 +210,7 @@ pub fn OpBuilder.add_map_search(
 pub fn OpBuilder.add_map_prefix(move b: OpBuilder, move map: FstMap, p: [u8]) -> OpBuilder {
     let raw: RawFst = map.into_raw()
     let st: RawStream = raw.prefix(p)
-    b.sources.push(OpSource { fst: move raw, stream: move st })
+    b.sources.push(OpSource.new(move raw, move st))
     b
 }
 
@@ -219,7 +251,7 @@ pub fn OpBuilder.add_set_search(
 pub fn OpBuilder.add_set_prefix(move b: OpBuilder, move set: FstSet, p: [u8]) -> OpBuilder {
     let raw: RawFst = set.into_raw()
     let st: RawStream = raw.prefix(p)
-    b.sources.push(OpSource { fst: move raw, stream: move st })
+    b.sources.push(OpSource.new(move raw, move st))
     b
 }
 
@@ -242,143 +274,299 @@ pub fn OpBuilder.len(b: OpBuilder) -> u64 {
 
 /// Streaming union of all added streams in lexicographic order.
 pub fn OpBuilder.union(move b: OpBuilder) -> OpStream {
-    OpStream {
-        kind: .Union,
-        primary: Vec.new<OpSource>(),
-        heap: StreamHeap.new(move b.sources, 0u64),
-    }
+    op_stream_init(.Union, move b.sources)
 }
 
 /// Streaming intersection of all added streams (keys present in every stream).
 pub fn OpBuilder.intersection(move b: OpBuilder) -> OpStream {
-    OpStream {
-        kind: .Intersection,
-        primary: Vec.new<OpSource>(),
-        heap: StreamHeap.new(move b.sources, 0u64),
-    }
+    op_stream_init(.Intersection, move b.sources)
 }
 
 /// Streaming set difference: keys in the first stream that do not appear in any subsequent stream.
 pub fn OpBuilder.difference(move b: OpBuilder) -> OpStream {
-    if b.sources.is_empty() {
-        return OpStream {
-            kind: .Difference,
-            primary: Vec.new<OpSource>(),
-            heap: StreamHeap.new(Vec.new<OpSource>(), 1u64),
-        }
-    }
-    let rest: Vec<OpSource> = Vec.with_capacity(b.sources.len() - 1u64)
-    let primary: Vec<OpSource> = Vec.with_capacity(1u64)
-    let idx: u64 = 0u64
-    for src in move b.sources {
-        if idx == 0u64 {
-            primary.push(move src)
-        } else {
-            rest.push(move src)
-        }
-        idx += 1u64
-    }
-    OpStream {
-        kind: .Difference,
-        primary,
-        heap: StreamHeap.new(move rest, 1u64),
-    }
+    op_stream_init(.Difference, move b.sources)
 }
 
 /// Streaming symmetric difference: keys occurring in an odd number of added streams.
 pub fn OpBuilder.symmetric_difference(move b: OpBuilder) -> OpStream {
-    OpStream {
-        kind: .SymmetricDifference,
-        primary: Vec.new<OpSource>(),
-        heap: StreamHeap.new(move b.sources, 0u64),
-    }
+    op_stream_init(.SymmetricDifference, move b.sources)
 }
 
 /// Lazy O(N log K) streaming result of a multi-FST set operation.
 pub struct OpStream {
     priv kind: OpKind,
-    priv primary: Vec<OpSource>,
-    priv heap: StreamHeap,
+    priv sources: Vec<OpSource>,
+    priv heap: Vec<u64>,
+    priv scratch_key: std.bytes.Bytes,
 }
 
-/// Yield the next `(key, Vec<IndexedValue>)` matching this set operation in lexicographic order.
-pub fn OpStream.next(mut s: OpStream) -> Option<OpEntry> {
+/// Fast heapless 2-way merge step for the common `K == 2` case.
+@overflow(wrap)
+priv fn op_next_two(mut s: OpStream) -> Option<OpEntry> {
     match s.kind {
         .Union => {
-            let .Some(first) = s.heap.pop() else { return .None }
-            let key: Vec<u8> = first.key
-            let vals: Vec<IndexedValue> = Vec.new<IndexedValue>()
-            vals.push(IndexedValue.new(first.idx, first.value))
-            s.heap.refill(first.idx)
-            while s.heap.pop_if_equal(key.view_of()) is .Some(dup) {
-                vals.push(IndexedValue.new(dup.idx, dup.value))
-                s.heap.refill(dup.idx)
-            }
-            .Some(OpEntry.new(move key, move vals))
-        }
-        .Intersection => {
-            let total: u64 = s.heap.num_sources()
-            if total == 0u64 {
+            let a_on: bool = s.sources[0u64].active
+            let b_on: bool = s.sources[1u64].active
+            if !a_on && !b_on {
                 return .None
             }
-            while true {
-                let .Some(first) = s.heap.pop() else { return .None }
-                let key: Vec<u8> = first.key
-                let vals: Vec<IndexedValue> = Vec.new<IndexedValue>()
-                vals.push(IndexedValue.new(first.idx, first.value))
-                s.heap.refill(first.idx)
-                let popped: u64 = 1u64
-                while s.heap.pop_if_equal(key.view_of()) is .Some(dup) {
-                    vals.push(IndexedValue.new(dup.idx, dup.value))
-                    s.heap.refill(dup.idx)
-                    popped += 1u64
-                }
-                if popped == total {
-                    return .Some(OpEntry.new(move key, move vals))
-                }
+            if a_on && !b_on {
+                let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                let _ = s.sources[0u64].advance()
+                return .Some(OpEntry.new(move key, move vals))
             }
-            .None
+            if !a_on {
+                let key: Vec<u8> = raw_stream_current_key(s.sources[1u64].stream).to_vec()
+                let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                vals.push(IndexedValue.new(1u64, s.sources[1u64].val))
+                let _ = s.sources[1u64].advance()
+                return .Some(OpEntry.new(move key, move vals))
+            }
+            let ord: Ordering = std.bytes.cmp(
+                raw_stream_current_key(s.sources[0u64].stream),
+                raw_stream_current_key(s.sources[1u64].stream),
+            )
+            if ord == .Less {
+                let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                let _ = s.sources[0u64].advance()
+                .Some(OpEntry.new(move key, move vals))
+            } else if ord == .Greater {
+                let key: Vec<u8> = raw_stream_current_key(s.sources[1u64].stream).to_vec()
+                let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                vals.push(IndexedValue.new(1u64, s.sources[1u64].val))
+                let _ = s.sources[1u64].advance()
+                .Some(OpEntry.new(move key, move vals))
+            } else {
+                let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                let vals: Vec<IndexedValue> = Vec.with_capacity(2u64)
+                vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                vals.push(IndexedValue.new(1u64, s.sources[1u64].val))
+                let _ = s.sources[0u64].advance()
+                let _ = s.sources[1u64].advance()
+                .Some(OpEntry.new(move key, move vals))
+            }
         }
-        .SymmetricDifference => {
-            while true {
-                let .Some(first) = s.heap.pop() else { return .None }
-                let key: Vec<u8> = first.key
-                let vals: Vec<IndexedValue> = Vec.new<IndexedValue>()
-                vals.push(IndexedValue.new(first.idx, first.value))
-                s.heap.refill(first.idx)
-                let popped: u64 = 1u64
-                while s.heap.pop_if_equal(key.view_of()) is .Some(dup) {
-                    vals.push(IndexedValue.new(dup.idx, dup.value))
-                    s.heap.refill(dup.idx)
-                    popped += 1u64
-                }
-                if (popped % 2u64) == 1u64 {
+        .Intersection => {
+            while s.sources[0u64].active && s.sources[1u64].active {
+                let ord: Ordering = std.bytes.cmp(
+                    raw_stream_current_key(s.sources[0u64].stream),
+                    raw_stream_current_key(s.sources[1u64].stream),
+                )
+                if ord == .Less {
+                    let _ = s.sources[0u64].advance()
+                } else if ord == .Greater {
+                    let _ = s.sources[1u64].advance()
+                } else {
+                    let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                    let vals: Vec<IndexedValue> = Vec.with_capacity(2u64)
+                    vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                    vals.push(IndexedValue.new(1u64, s.sources[1u64].val))
+                    let _ = s.sources[0u64].advance()
+                    let _ = s.sources[1u64].advance()
                     return .Some(OpEntry.new(move key, move vals))
                 }
             }
             .None
         }
         .Difference => {
-            if s.primary.is_empty() {
-                return .None
-            }
-            while true {
-                let .Some(entry) = s.primary[0u64].next() else { return .None }
-                let unique: bool = true
-                while s.heap.pop_if_le(entry.key.view_of()) is .Some(other) {
-                    if std.bytes.cmp(other.key.view_of(), entry.key.view_of()) == .Equal {
-                        unique = false
-                    }
-                    s.heap.refill(other.idx - 1u64)
+            while s.sources[0u64].active {
+                if !s.sources[1u64].active {
+                    let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                    let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                    vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                    let _ = s.sources[0u64].advance()
+                    return .Some(OpEntry.new(move key, move vals))
                 }
-                if unique {
-                    let vals: Vec<IndexedValue> = Vec.new<IndexedValue>()
-                    vals.push(IndexedValue.new(0u64, entry.value))
-                    return .Some(OpEntry.new(entry.key, move vals))
+                let ord: Ordering = std.bytes.cmp(
+                    raw_stream_current_key(s.sources[0u64].stream),
+                    raw_stream_current_key(s.sources[1u64].stream),
+                )
+                if ord == .Less {
+                    let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                    let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                    vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                    let _ = s.sources[0u64].advance()
+                    return .Some(OpEntry.new(move key, move vals))
+                } else if ord == .Greater {
+                    let _ = s.sources[1u64].advance()
+                } else {
+                    let _ = s.sources[0u64].advance()
+                    let _ = s.sources[1u64].advance()
                 }
             }
             .None
         }
+        .SymmetricDifference => {
+            while true {
+                let a_on: bool = s.sources[0u64].active
+                let b_on: bool = s.sources[1u64].active
+                if !a_on && !b_on {
+                    return .None
+                }
+                if a_on && !b_on {
+                    let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                    let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                    vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                    let _ = s.sources[0u64].advance()
+                    return .Some(OpEntry.new(move key, move vals))
+                }
+                if !a_on {
+                    let key: Vec<u8> = raw_stream_current_key(s.sources[1u64].stream).to_vec()
+                    let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                    vals.push(IndexedValue.new(1u64, s.sources[1u64].val))
+                    let _ = s.sources[1u64].advance()
+                    return .Some(OpEntry.new(move key, move vals))
+                }
+                let ord: Ordering = std.bytes.cmp(
+                    raw_stream_current_key(s.sources[0u64].stream),
+                    raw_stream_current_key(s.sources[1u64].stream),
+                )
+                if ord == .Less {
+                    let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                    let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                    vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                    let _ = s.sources[0u64].advance()
+                    return .Some(OpEntry.new(move key, move vals))
+                } else if ord == .Greater {
+                    let key: Vec<u8> = raw_stream_current_key(s.sources[1u64].stream).to_vec()
+                    let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                    vals.push(IndexedValue.new(1u64, s.sources[1u64].val))
+                    let _ = s.sources[1u64].advance()
+                    return .Some(OpEntry.new(move key, move vals))
+                } else {
+                    let _ = s.sources[0u64].advance()
+                    let _ = s.sources[1u64].advance()
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// General `K != 2` streaming set-operation step backed by an index-only min-heap.
+@overflow(wrap)
+priv fn op_next_general(mut s: OpStream) -> Option<OpEntry> {
+    let total: u64 = s.sources.len()
+    if total == 0u64 {
+        return .None
+    }
+    match s.kind {
+        .Union => {
+            if s.heap.is_empty() {
+                return .None
+            }
+            let first_idx: u64 = s.heap[0u64]
+            let key: Vec<u8> = raw_stream_current_key(s.sources[first_idx].stream).to_vec()
+            let vals: Vec<IndexedValue> = Vec.with_capacity(2u64)
+            vals.push(IndexedValue.new(first_idx, s.sources[first_idx].val))
+            let still_a: bool = s.sources[first_idx].advance()
+            op_heap_replace_or_pop_root(mut s.heap, s.sources.view_of(), first_idx, still_a)
+            while !s.heap.is_empty() {
+                let top_idx: u64 = s.heap[0u64]
+                if !std.bytes.eq(raw_stream_current_key(s.sources[top_idx].stream), key.view_of()) {
+                    break
+                }
+                vals.push(IndexedValue.new(top_idx, s.sources[top_idx].val))
+                let still: bool = s.sources[top_idx].advance()
+                op_heap_replace_or_pop_root(mut s.heap, s.sources.view_of(), top_idx, still)
+            }
+            .Some(OpEntry.new(move key, move vals))
+        }
+        .Intersection => {
+            while s.heap.len() == total {
+                let first_idx: u64 = s.heap[0u64]
+                s.scratch_key.clear()
+                s.scratch_key.push_bytes(raw_stream_current_key(s.sources[first_idx].stream))
+                let vals: Vec<IndexedValue> = Vec.with_capacity(total)
+                vals.push(IndexedValue.new(first_idx, s.sources[first_idx].val))
+                let still_a: bool = s.sources[first_idx].advance()
+                op_heap_replace_or_pop_root(mut s.heap, s.sources.view_of(), first_idx, still_a)
+                let popped: u64 = 1u64
+                while !s.heap.is_empty() {
+                    let top_idx: u64 = s.heap[0u64]
+                    if !std.bytes.eq(raw_stream_current_key(s.sources[top_idx].stream), s.scratch_key.view_of()) {
+                        break
+                    }
+                    vals.push(IndexedValue.new(top_idx, s.sources[top_idx].val))
+                    let still: bool = s.sources[top_idx].advance()
+                    op_heap_replace_or_pop_root(mut s.heap, s.sources.view_of(), top_idx, still)
+                    popped += 1u64
+                }
+                if popped == total {
+                    return .Some(OpEntry.new(s.scratch_key.view_of().to_vec(), move vals))
+                }
+            }
+            .None
+        }
+        .SymmetricDifference => {
+            while !s.heap.is_empty() {
+                let first_idx: u64 = s.heap[0u64]
+                s.scratch_key.clear()
+                s.scratch_key.push_bytes(raw_stream_current_key(s.sources[first_idx].stream))
+                let vals: Vec<IndexedValue> = Vec.with_capacity(2u64)
+                vals.push(IndexedValue.new(first_idx, s.sources[first_idx].val))
+                let still_a: bool = s.sources[first_idx].advance()
+                op_heap_replace_or_pop_root(mut s.heap, s.sources.view_of(), first_idx, still_a)
+                let popped: u64 = 1u64
+                while !s.heap.is_empty() {
+                    let top_idx: u64 = s.heap[0u64]
+                    if !std.bytes.eq(raw_stream_current_key(s.sources[top_idx].stream), s.scratch_key.view_of()) {
+                        break
+                    }
+                    vals.push(IndexedValue.new(top_idx, s.sources[top_idx].val))
+                    let still: bool = s.sources[top_idx].advance()
+                    op_heap_replace_or_pop_root(mut s.heap, s.sources.view_of(), top_idx, still)
+                    popped += 1u64
+                }
+                if (popped & 1u64) == 1u64 {
+                    return .Some(OpEntry.new(s.scratch_key.view_of().to_vec(), move vals))
+                }
+            }
+            .None
+        }
+        .Difference => {
+            while s.sources[0u64].active {
+                let unique: bool = true
+                while !s.heap.is_empty() {
+                    let top_idx: u64 = s.heap[0u64]
+                    let ord: Ordering = std.bytes.cmp(
+                        raw_stream_current_key(s.sources[top_idx].stream),
+                        raw_stream_current_key(s.sources[0u64].stream),
+                    )
+                    if ord == .Greater {
+                        break
+                    }
+                    if ord == .Equal {
+                        unique = false
+                    }
+                    let still: bool = s.sources[top_idx].advance()
+                    op_heap_replace_or_pop_root(mut s.heap, s.sources.view_of(), top_idx, still)
+                }
+                if unique {
+                    let key: Vec<u8> = raw_stream_current_key(s.sources[0u64].stream).to_vec()
+                    let vals: Vec<IndexedValue> = Vec.with_capacity(1u64)
+                    vals.push(IndexedValue.new(0u64, s.sources[0u64].val))
+                    let _ = s.sources[0u64].advance()
+                    return .Some(OpEntry.new(move key, move vals))
+                }
+                let _ = s.sources[0u64].advance()
+            }
+            .None
+        }
+    }
+}
+
+/// Yield the next `(key, Vec<IndexedValue>)` matching this set operation in lexicographic order.
+@inline
+pub fn OpStream.next(mut s: OpStream) -> Option<OpEntry> {
+    if s.sources.len() == 2u64 {
+        op_next_two(mut s)
+    } else {
+        op_next_general(mut s)
     }
 }
 

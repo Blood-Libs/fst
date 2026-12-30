@@ -10,6 +10,7 @@ pub struct RawFst {
     priv ty: u64,
     priv count: u64,
     priv checksum: Option<u32>,
+    priv verified: bool,
 }
 
 /// Internal constructor used by `RawBuilder.into_fst` once the buffer is freshly built.
@@ -20,8 +21,9 @@ priv fn raw_fst_from_parts(
     ty: u64,
     count: u64,
     checksum: Option<u32>,
+    verified: bool,
 ) -> RawFst {
-    RawFst { data, ver, root_pos, ty, count, checksum }
+    RawFst { data, ver, root_pos, ty, count, checksum, verified }
 }
 
 /// Construct an empty `RawFst` containing zero keys.
@@ -104,6 +106,7 @@ pub fn RawFst.from_bytes(move data: Vec<u8>) -> RawFst fails { Error } {
         ty: fst_type,
         count,
         checksum,
+        verified: true,
     }
 }
 
@@ -118,6 +121,7 @@ pub fn RawFst.from_bytes_unverified(move data: Vec<u8>) -> RawFst fails { Error 
         ty: meta.1,
         count: meta.2,
         checksum: meta.4,
+        verified: false,
     }
 }
 
@@ -200,52 +204,669 @@ pub fn RawFst.into_bytes(move f: RawFst) -> Vec<u8> {
     f.data
 }
 
-/// Look up `key` in O(|key|), summing outputs along the path. Never traps even on unverified bytes.
-pub fn RawFst.get(f: RawFst, key: [u8]) -> Option<Output> {
-    let bytes: [u8] = f.data.view_of()
-    let .Some(cur) = Node.decode_checked(f.ver, f.root_pos, bytes) else { return .None }
-    let out: Output = Output.zero()
-    let i: u64 = 0u64
-    while i < key.len() {
-        let .Some(ti) = cur.find_input(bytes, key[i]) else { return .None }
-        let .Some(t) = cur.transition_checked(bytes, ti) else { return .None }
-        let .Some(next_out) = out.cat_checked(t.out) else { return .None }
-        out = next_out
-        if t.addr != EMPTY_ADDRESS && t.addr >= cur.end {
+/// Direct byte-level key/suffix lookup starting from `(start_addr, start_out)` consuming `key[from_idx..]`.
+/// Never constructs intermediate `Node` structs or decodes intermediate `final_output` values,
+/// and remains 100% trap-free even on unverified/corrupt buffers.
+@overflow(wrap)
+@inline
+priv fn raw_walk_get(
+    ver: u64,
+    verified: bool,
+    bytes: [u8],
+    start_addr: u64,
+    start_out: u64,
+    key: [u8],
+    from_idx: u64,
+) -> Option<u64> {
+    let dlen: u64 = bytes.len()
+    let klen: u64 = key.len()
+    let addr: u64 = start_addr
+    let out_val: u64 = start_out
+    let ki: u64 = from_idx
+    while ki < klen {
+        if addr == EMPTY_ADDRESS || addr < HEADER_SIZE || addr >= dlen {
             return .None
         }
-        let .Some(next_node) = Node.decode_checked(f.ver, t.addr, bytes) else { return .None }
-        cur = next_node
-        i += 1u64
+        let state: u8 = bytes[addr]
+        let b: u8 = key[ki]
+        let tag: u8 = state & 0xc0u8
+        if tag == 0xc0u8 {
+            // OneTransNext: 0 output, target = node_end - 1.
+            let cidx: u8 = state & 0x3fu8
+            if cidx != 0u8 {
+                if COMMON_INPUTS_INV[(cidx - 1u8).to_u64()] != b {
+                    return .None
+                }
+                if addr <= HEADER_SIZE {
+                    return .None
+                }
+                addr = addr - 1u64
+            } else {
+                if addr <= HEADER_SIZE + 1u64 {
+                    return .None
+                }
+                if bytes[addr - 1u64] != b {
+                    return .None
+                }
+                addr = addr - 2u64
+            }
+            ki += 1u64
+            continue
+        }
+        if tag == 0x80u8 {
+            // OneTrans: check input byte before unpacking pack sizes / delta / output.
+            let cidx: u8 = state & 0x3fu8
+            let inp_len: u64 = if cidx != 0u8 {
+                if COMMON_INPUTS_INV[(cidx - 1u8).to_u64()] != b {
+                    return .None
+                }
+                0u64
+            } else {
+                if addr < HEADER_SIZE + 2u64 {
+                    return .None
+                }
+                if bytes[addr - 1u64] != b {
+                    return .None
+                }
+                1u64
+            }
+            let hdr_before: u64 = inp_len + 1u64
+            if addr < HEADER_SIZE + hdr_before {
+                return .None
+            }
+            let pb: u8 = bytes[addr - hdr_before]
+            let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+            let os: u64 = (pb & 0x0fu8).to_u64()
+            if ts < 1u64 || ts > 8u64 || os > 8u64 {
+                return .None
+            }
+            let total_before: u64 = hdr_before + ts + os
+            if addr < HEADER_SIZE + total_before {
+                return .None
+            }
+            let node_end: u64 = addr - total_before
+            let delta: u64 = unpack_uint_fast(bytes, addr - hdr_before - ts, ts)
+            if os != 0u64 {
+                let ov: u64 = unpack_uint_fast(bytes, node_end, os)
+                let next_out: u64 = out_val + ov
+                if next_out < out_val {
+                    return .None
+                }
+                out_val = next_out
+            }
+            if delta == EMPTY_ADDRESS {
+                addr = EMPTY_ADDRESS
+            } else {
+                if delta > node_end {
+                    return .None
+                }
+                let target: u64 = node_end - delta
+                if target < HEADER_SIZE {
+                    return .None
+                }
+                addr = target
+            }
+            ki += 1u64
+            continue
+        }
+        // AnyTrans: skip final_output decoding during intermediate traversal steps.
+        let is_final: bool = (state & 0x40u8) != 0u8
+        let inline_n: u8 = state & 0x3fu8
+        let ntrans_len: u64 = if inline_n == 0u8 { 1u64 } else { 0u64 }
+        let hdr_before: u64 = ntrans_len + 1u64
+        if addr < HEADER_SIZE + hdr_before {
+            return .None
+        }
+        let nt: u64 = if inline_n != 0u8 {
+            inline_n.to_u64()
+        } else {
+            let rn: u64 = bytes[addr - 1u64].to_u64()
+            if rn == 1u64 { 256u64 } else { rn }
+        }
+        if nt == 0u64 {
+            return .None
+        }
+        let pb: u8 = bytes[addr - hdr_before]
+        let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+        let os: u64 = (pb & 0x0fu8).to_u64()
+        if ts == 0u64 || ts > 8u64 || os > 8u64 {
+            return .None
+        }
+        let idx_size: u64 = if ver >= 2u64 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+        let final_out_bytes: u64 = if is_final { os } else { 0u64 }
+        let total_before: u64 = hdr_before + idx_size + nt + (nt * ts) + (nt * os) + final_out_bytes
+        if addr < HEADER_SIZE + total_before {
+            return .None
+        }
+        let node_end: u64 = addr - total_before
+        let inps_top: u64 = addr - hdr_before - idx_size
+        let ti: u64 = if idx_size != 0u64 {
+            let slot: u64 = bytes[inps_top + b.to_u64()].to_u64()
+            if slot >= nt {
+                return .None
+            }
+            if !verified && bytes[inps_top - 1u64 - slot] != b {
+                return .None
+            }
+            slot
+        } else {
+            let start: u64 = inps_top - nt
+            if nt > 8u64 {
+                let hit: u64 = std.bytes.find_byte(bytes, start, inps_top, b)
+                if hit >= inps_top {
+                    return .None
+                }
+                inps_top - 1u64 - hit
+            } else {
+                let pos: u64 = start
+                while pos < inps_top && bytes[pos] != b {
+                    pos += 1u64
+                }
+                if pos >= inps_top {
+                    return .None
+                }
+                inps_top - 1u64 - pos
+            }
+        }
+        let addrs_top: u64 = inps_top - nt
+        let delta: u64 = unpack_uint_fast(bytes, addrs_top - (ti + 1u64) * ts, ts)
+        if os != 0u64 {
+            let outs_top: u64 = addrs_top - (nt * ts)
+            let ov: u64 = unpack_uint_fast(bytes, outs_top - (ti + 1u64) * os, os)
+            let next_out: u64 = out_val + ov
+            if next_out < out_val {
+                return .None
+            }
+            out_val = next_out
+        }
+        if delta == EMPTY_ADDRESS {
+            addr = EMPTY_ADDRESS
+        } else {
+            if delta > node_end {
+                return .None
+            }
+            let target: u64 = node_end - delta
+            if target < HEADER_SIZE {
+                return .None
+            }
+            addr = target
+        }
+        ki += 1u64
     }
-    if !cur.is_final {
+    if addr == EMPTY_ADDRESS {
+        return .Some(out_val)
+    }
+    if addr < HEADER_SIZE || addr >= dlen {
         return .None
     }
-    out.cat_checked(cur.final_output)
+    let state: u8 = bytes[addr]
+    if (state & 0xc0u8) != 0x40u8 {
+        return .None
+    }
+    let inline_n: u8 = state & 0x3fu8
+    let ntrans_len: u64 = if inline_n == 0u8 { 1u64 } else { 0u64 }
+    let hdr_before: u64 = ntrans_len + 1u64
+    if addr < HEADER_SIZE + hdr_before {
+        return .None
+    }
+    let nt: u64 = if inline_n != 0u8 {
+        inline_n.to_u64()
+    } else {
+        let rn: u64 = bytes[addr - 1u64].to_u64()
+        if rn == 1u64 { 256u64 } else { rn }
+    }
+    let pb: u8 = bytes[addr - hdr_before]
+    let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+    let os: u64 = (pb & 0x0fu8).to_u64()
+    if ts > 8u64 || os > 8u64 {
+        return .None
+    }
+    if (nt > 0u64 && ts == 0u64) || (nt == 0u64 && ts != 0u64) {
+        return .None
+    }
+    let idx_size: u64 = if ver >= 2u64 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+    let total_before: u64 = hdr_before + idx_size + nt + (nt * ts) + (nt * os) + os
+    if addr < HEADER_SIZE + total_before {
+        return .None
+    }
+    if os == 0u64 {
+        return .Some(out_val)
+    }
+    let fout: u64 = unpack_uint_fast(bytes, addr - total_before, os)
+    let sum: u64 = out_val + fout
+    if sum < out_val {
+        return .None
+    }
+    .Some(sum)
+}
+
+/// Direct byte-level exact suffix walk over `syms[from_p..]` (ASCII query codes) for fast Levenshtein.
+@overflow(wrap)
+@inline
+priv fn raw_walk_get_u32_ascii(
+    ver: u64,
+    verified: bool,
+    bytes: [u8],
+    start_addr: u64,
+    start_out: u64,
+    syms: [u32],
+    from_p: u64,
+) -> Option<u64> {
+    let dlen: u64 = bytes.len()
+    let slen: u64 = syms.len()
+    let addr: u64 = start_addr
+    let out_val: u64 = start_out
+    let ki: u64 = from_p
+    while ki < slen {
+        if addr == EMPTY_ADDRESS || addr < HEADER_SIZE || addr >= dlen {
+            return .None
+        }
+        let state: u8 = bytes[addr]
+        let b: u8 = syms[ki].to_u8()
+        let tag: u8 = state & 0xc0u8
+        if tag == 0xc0u8 {
+            let cidx: u8 = state & 0x3fu8
+            if cidx != 0u8 {
+                if COMMON_INPUTS_INV[(cidx - 1u8).to_u64()] != b {
+                    return .None
+                }
+                if addr <= HEADER_SIZE {
+                    return .None
+                }
+                addr = addr - 1u64
+            } else {
+                if addr <= HEADER_SIZE + 1u64 {
+                    return .None
+                }
+                if bytes[addr - 1u64] != b {
+                    return .None
+                }
+                addr = addr - 2u64
+            }
+            ki += 1u64
+            continue
+        }
+        if tag == 0x80u8 {
+            let cidx: u8 = state & 0x3fu8
+            let inp_len: u64 = if cidx != 0u8 {
+                if COMMON_INPUTS_INV[(cidx - 1u8).to_u64()] != b {
+                    return .None
+                }
+                0u64
+            } else {
+                if addr < HEADER_SIZE + 2u64 {
+                    return .None
+                }
+                if bytes[addr - 1u64] != b {
+                    return .None
+                }
+                1u64
+            }
+            let hdr_before: u64 = inp_len + 1u64
+            if addr < HEADER_SIZE + hdr_before {
+                return .None
+            }
+            let pb: u8 = bytes[addr - hdr_before]
+            let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+            let os: u64 = (pb & 0x0fu8).to_u64()
+            if ts < 1u64 || ts > 8u64 || os > 8u64 {
+                return .None
+            }
+            let total_before: u64 = hdr_before + ts + os
+            if addr < HEADER_SIZE + total_before {
+                return .None
+            }
+            let node_end: u64 = addr - total_before
+            let delta: u64 = unpack_uint_fast(bytes, addr - hdr_before - ts, ts)
+            if os != 0u64 {
+                let ov: u64 = unpack_uint_fast(bytes, node_end, os)
+                let next_out: u64 = out_val + ov
+                if next_out < out_val {
+                    return .None
+                }
+                out_val = next_out
+            }
+            if delta == EMPTY_ADDRESS {
+                addr = EMPTY_ADDRESS
+            } else {
+                if delta > node_end {
+                    return .None
+                }
+                let target: u64 = node_end - delta
+                if target < HEADER_SIZE {
+                    return .None
+                }
+                addr = target
+            }
+            ki += 1u64
+            continue
+        }
+        let is_final: bool = (state & 0x40u8) != 0u8
+        let inline_n: u8 = state & 0x3fu8
+        let ntrans_len: u64 = if inline_n == 0u8 { 1u64 } else { 0u64 }
+        let hdr_before: u64 = ntrans_len + 1u64
+        if addr < HEADER_SIZE + hdr_before {
+            return .None
+        }
+        let nt: u64 = if inline_n != 0u8 {
+            inline_n.to_u64()
+        } else {
+            let rn: u64 = bytes[addr - 1u64].to_u64()
+            if rn == 1u64 { 256u64 } else { rn }
+        }
+        if nt == 0u64 {
+            return .None
+        }
+        let pb: u8 = bytes[addr - hdr_before]
+        let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+        let os: u64 = (pb & 0x0fu8).to_u64()
+        if ts == 0u64 || ts > 8u64 || os > 8u64 {
+            return .None
+        }
+        let idx_size: u64 = if ver >= 2u64 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+        let final_out_bytes: u64 = if is_final { os } else { 0u64 }
+        let total_before: u64 = hdr_before + idx_size + nt + (nt * ts) + (nt * os) + final_out_bytes
+        if addr < HEADER_SIZE + total_before {
+            return .None
+        }
+        let node_end: u64 = addr - total_before
+        let inps_top: u64 = addr - hdr_before - idx_size
+        let ti: u64 = if idx_size != 0u64 {
+            let slot: u64 = bytes[inps_top + b.to_u64()].to_u64()
+            if slot >= nt {
+                return .None
+            }
+            if !verified && bytes[inps_top - 1u64 - slot] != b {
+                return .None
+            }
+            slot
+        } else {
+            let start: u64 = inps_top - nt
+            if nt > 8u64 {
+                let hit: u64 = std.bytes.find_byte(bytes, start, inps_top, b)
+                if hit >= inps_top {
+                    return .None
+                }
+                inps_top - 1u64 - hit
+            } else {
+                let pos: u64 = start
+                while pos < inps_top && bytes[pos] != b {
+                    pos += 1u64
+                }
+                if pos >= inps_top {
+                    return .None
+                }
+                inps_top - 1u64 - pos
+            }
+        }
+        let addrs_top: u64 = inps_top - nt
+        let delta: u64 = unpack_uint_fast(bytes, addrs_top - (ti + 1u64) * ts, ts)
+        if os != 0u64 {
+            let outs_top: u64 = addrs_top - (nt * ts)
+            let ov: u64 = unpack_uint_fast(bytes, outs_top - (ti + 1u64) * os, os)
+            let next_out: u64 = out_val + ov
+            if next_out < out_val {
+                return .None
+            }
+            out_val = next_out
+        }
+        if delta == EMPTY_ADDRESS {
+            addr = EMPTY_ADDRESS
+        } else {
+            if delta > node_end {
+                return .None
+            }
+            let target: u64 = node_end - delta
+            if target < HEADER_SIZE {
+                return .None
+            }
+            addr = target
+        }
+        ki += 1u64
+    }
+    if addr == EMPTY_ADDRESS {
+        return .Some(out_val)
+    }
+    if addr < HEADER_SIZE || addr >= dlen {
+        return .None
+    }
+    let state: u8 = bytes[addr]
+    if (state & 0xc0u8) != 0x40u8 {
+        return .None
+    }
+    let inline_n: u8 = state & 0x3fu8
+    let ntrans_len: u64 = if inline_n == 0u8 { 1u64 } else { 0u64 }
+    let hdr_before: u64 = ntrans_len + 1u64
+    if addr < HEADER_SIZE + hdr_before {
+        return .None
+    }
+    let nt: u64 = if inline_n != 0u8 {
+        inline_n.to_u64()
+    } else {
+        let rn: u64 = bytes[addr - 1u64].to_u64()
+        if rn == 1u64 { 256u64 } else { rn }
+    }
+    let pb: u8 = bytes[addr - hdr_before]
+    let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+    let os: u64 = (pb & 0x0fu8).to_u64()
+    if ts > 8u64 || os > 8u64 {
+        return .None
+    }
+    if (nt > 0u64 && ts == 0u64) || (nt == 0u64 && ts != 0u64) {
+        return .None
+    }
+    let idx_size: u64 = if ver >= 2u64 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+    let total_before: u64 = hdr_before + idx_size + nt + (nt * ts) + (nt * os) + os
+    if addr < HEADER_SIZE + total_before {
+        return .None
+    }
+    if os == 0u64 {
+        return .Some(out_val)
+    }
+    let fout: u64 = unpack_uint_fast(bytes, addr - total_before, os)
+    let sum: u64 = out_val + fout
+    if sum < out_val {
+        return .None
+    }
+    .Some(sum)
+}
+
+/// Look up `key` in O(|key|), summing outputs along the path. Never traps even on unverified bytes.
+@overflow(wrap)
+pub fn RawFst.get(f: RawFst, key: [u8]) -> Option<Output> {
+    if f.ver == 0u64 || f.ver > VERSION {
+        return .None
+    }
+    match raw_walk_get(f.ver, f.verified, f.data.view_of(), f.root_pos, 0u64, key, 0u64) {
+        .Some(v) => .Some(Output.new(v)),
+        .None => .None,
+    }
 }
 
 /// Look up UTF-8 string `key`.
+@inline
 pub fn RawFst.get_str(f: RawFst, key: str) -> Option<Output> {
     let bs: [u8] = key
     f.get(bs)
 }
 
-/// Membership test for `key` in O(|key|).
+/// Membership test for `key` in O(|key|), skipping output decoding completely.
+@overflow(wrap)
 pub fn RawFst.contains_key(f: RawFst, key: [u8]) -> bool {
+    if f.ver == 0u64 || f.ver > VERSION {
+        return false
+    }
     let bytes: [u8] = f.data.view_of()
-    let .Some(cur) = Node.decode_checked(f.ver, f.root_pos, bytes) else { return false }
-    let i: u64 = 0u64
-    while i < key.len() {
-        let .Some(ti) = cur.find_input(bytes, key[i]) else { return false }
-        let .Some(next_addr) = cur.transition_addr_checked(bytes, ti) else { return false }
-        if next_addr != EMPTY_ADDRESS && next_addr >= cur.end {
+    let dlen: u64 = bytes.len()
+    let klen: u64 = key.len()
+    let addr: u64 = f.root_pos
+    let ver: u64 = f.ver
+    let verified: bool = f.verified
+    let ki: u64 = 0u64
+    while ki < klen {
+        if addr == EMPTY_ADDRESS || addr < HEADER_SIZE || addr >= dlen {
             return false
         }
-        let .Some(next_node) = Node.decode_checked(f.ver, next_addr, bytes) else { return false }
-        cur = next_node
-        i += 1u64
+        let state: u8 = bytes[addr]
+        let b: u8 = key[ki]
+        let tag: u8 = state & 0xc0u8
+        if tag == 0xc0u8 {
+            let cidx: u8 = state & 0x3fu8
+            if cidx != 0u8 {
+                if COMMON_INPUTS_INV[(cidx - 1u8).to_u64()] != b {
+                    return false
+                }
+                if addr <= HEADER_SIZE {
+                    return false
+                }
+                addr = addr - 1u64
+            } else {
+                if addr <= HEADER_SIZE + 1u64 {
+                    return false
+                }
+                if bytes[addr - 1u64] != b {
+                    return false
+                }
+                addr = addr - 2u64
+            }
+            ki += 1u64
+            continue
+        }
+        if tag == 0x80u8 {
+            let cidx: u8 = state & 0x3fu8
+            let inp_len: u64 = if cidx != 0u8 {
+                if COMMON_INPUTS_INV[(cidx - 1u8).to_u64()] != b {
+                    return false
+                }
+                0u64
+            } else {
+                if addr < HEADER_SIZE + 2u64 {
+                    return false
+                }
+                if bytes[addr - 1u64] != b {
+                    return false
+                }
+                1u64
+            }
+            let hdr_before: u64 = inp_len + 1u64
+            if addr < HEADER_SIZE + hdr_before {
+                return false
+            }
+            let pb: u8 = bytes[addr - hdr_before]
+            let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+            let os: u64 = (pb & 0x0fu8).to_u64()
+            if ts < 1u64 || ts > 8u64 || os > 8u64 {
+                return false
+            }
+            let total_before: u64 = hdr_before + ts + os
+            if addr < HEADER_SIZE + total_before {
+                return false
+            }
+            let node_end: u64 = addr - total_before
+            let delta: u64 = unpack_uint_fast(bytes, addr - hdr_before - ts, ts)
+            if delta == EMPTY_ADDRESS {
+                addr = EMPTY_ADDRESS
+            } else {
+                if delta > node_end {
+                    return false
+                }
+                let target: u64 = node_end - delta
+                if target < HEADER_SIZE {
+                    return false
+                }
+                addr = target
+            }
+            ki += 1u64
+            continue
+        }
+        let is_final: bool = (state & 0x40u8) != 0u8
+        let inline_n: u8 = state & 0x3fu8
+        let ntrans_len: u64 = if inline_n == 0u8 { 1u64 } else { 0u64 }
+        let hdr_before: u64 = ntrans_len + 1u64
+        if addr < HEADER_SIZE + hdr_before {
+            return false
+        }
+        let nt: u64 = if inline_n != 0u8 {
+            inline_n.to_u64()
+        } else {
+            let rn: u64 = bytes[addr - 1u64].to_u64()
+            if rn == 1u64 { 256u64 } else { rn }
+        }
+        if nt == 0u64 {
+            return false
+        }
+        let pb: u8 = bytes[addr - hdr_before]
+        let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+        let os: u64 = (pb & 0x0fu8).to_u64()
+        if ts == 0u64 || ts > 8u64 || os > 8u64 {
+            return false
+        }
+        let idx_size: u64 = if ver >= 2u64 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+        let final_out_bytes: u64 = if is_final { os } else { 0u64 }
+        let total_before: u64 = hdr_before + idx_size + nt + (nt * ts) + (nt * os) + final_out_bytes
+        if addr < HEADER_SIZE + total_before {
+            return false
+        }
+        let node_end: u64 = addr - total_before
+        let inps_top: u64 = addr - hdr_before - idx_size
+        let ti: u64 = if idx_size != 0u64 {
+            let slot: u64 = bytes[inps_top + b.to_u64()].to_u64()
+            if slot >= nt {
+                return false
+            }
+            if !verified && bytes[inps_top - 1u64 - slot] != b {
+                return false
+            }
+            slot
+        } else {
+            let start: u64 = inps_top - nt
+            if nt > 8u64 {
+                let hit: u64 = std.bytes.find_byte(bytes, start, inps_top, b)
+                if hit >= inps_top {
+                    return false
+                }
+                inps_top - 1u64 - hit
+            } else {
+                let pos: u64 = start
+                while pos < inps_top && bytes[pos] != b {
+                    pos += 1u64
+                }
+                if pos >= inps_top {
+                    return false
+                }
+                inps_top - 1u64 - pos
+            }
+        }
+        let addrs_top: u64 = inps_top - nt
+        let delta: u64 = unpack_uint_fast(bytes, addrs_top - (ti + 1u64) * ts, ts)
+        if delta == EMPTY_ADDRESS {
+            addr = EMPTY_ADDRESS
+        } else {
+            if delta > node_end {
+                return false
+            }
+            let target: u64 = node_end - delta
+            if target < HEADER_SIZE {
+                return false
+            }
+            addr = target
+        }
+        ki += 1u64
     }
-    cur.is_final
+    if addr == EMPTY_ADDRESS {
+        return true
+    }
+    if addr < HEADER_SIZE || addr >= dlen {
+        return false
+    }
+    if verified {
+        (bytes[addr] & 0xc0u8) == 0x40u8
+    } else {
+        match Node.decode_checked(ver, addr, bytes) {
+            .Some(n) => n.is_final,
+            .None => false,
+        }
+    }
 }
 
 /// Reverse lookup: find the key mapped to `value` when values are monotonically increasing in key order.
@@ -279,22 +900,318 @@ pub fn RawFst.get_key(f: RawFst, value: u64) -> Option<Vec<u8>> {
     .Some(move key)
 }
 
-/// Single frame on the ordered DFS traversal stack.
-priv struct StreamFrame {
-    priv node: Node,
-    priv trans: u64,
-    priv out: Output,
-    priv aut_state: AutomatonState,
+/// 64-entry De Bruijn lookup table for branchless `ctz_u64` (count trailing zeros of non-zero `u64`).
+priv const DE_BRUIJN_64: [u8; 64] = [
+    0u8, 1u8, 48u8, 2u8, 57u8, 49u8, 28u8, 3u8,
+    61u8, 58u8, 50u8, 42u8, 38u8, 29u8, 17u8, 4u8,
+    62u8, 55u8, 59u8, 36u8, 53u8, 51u8, 43u8, 22u8,
+    45u8, 39u8, 33u8, 30u8, 24u8, 18u8, 12u8, 5u8,
+    63u8, 47u8, 56u8, 27u8, 60u8, 41u8, 37u8, 16u8,
+    54u8, 35u8, 52u8, 21u8, 44u8, 32u8, 23u8, 11u8,
+    46u8, 26u8, 40u8, 15u8, 34u8, 20u8, 31u8, 10u8,
+    25u8, 14u8, 19u8, 9u8, 13u8, 8u8, 7u8, 6u8,
+]
+
+/// Count trailing zero bits in a non-zero `u64` using a 3-instruction De Bruijn multiply.
+@overflow(wrap)
+@inline
+priv fn ctz_u64(x: u64) -> u64 {
+    let lsb: u64 = x & (0u64 - x)
+    DE_BRUIJN_64[((lsb * 0x03f7_9d71_b4cb_0a89u64) >> 58u64)].to_u64()
+}
+
+/// Compact pre-decoded DFS frame (`Copy`, 56 bytes — fits in one 64-byte cache line)
+/// eliminating per-transition offset arithmetic and heap allocations during FST streaming.
+/// `base_top` stores `inps_top` for `AnyTrans` (`addrs_top = base_top - ntrans`) and `addrs_top`
+/// for `OneTrans`.
+@derive(Copy)
+priv struct FastFrame {
+    priv node_addr: u64,
+    priv node_end: u64,
+    priv out: u64,
+    priv base_top: u64,
+    priv aut_u64: u64,
+    priv trans: u16,
+    priv ntrans: u16,
+    priv pop_len: u16,
+    priv kind: u8,
+    priv tsize: u8,
+    priv osize: u8,
+    priv one_inp: u8,
+    priv aut_aux: u8,
+}
+
+/// Result of decoding a node into a `FastFrame` plus its immediate finality metadata.
+priv struct DecodedFast {
+    priv frame: FastFrame,
+    priv is_final: bool,
+    priv final_out: u64,
+}
+
+/// Decode a compiled FST node at `addr` into a compact `FastFrame` with precomputed byte offsets.
+/// Never traps on arbitrary or corrupted buffers.
+@overflow(wrap)
+@inline
+priv fn decode_fast(
+    ver: u64,
+    addr: u64,
+    bytes: [u8],
+    out_acc: u64,
+    pop_len: u16,
+    aut_u64: u64,
+    aut_aux: u8,
+) -> Option<DecodedFast> {
+    if ver == 0u64 || ver > VERSION {
+        return .None
+    }
+    if addr == EMPTY_ADDRESS {
+        return .Some(DecodedFast {
+            frame: FastFrame {
+                node_addr: EMPTY_ADDRESS,
+                node_end: EMPTY_ADDRESS,
+                out: out_acc,
+                base_top: 0u64,
+                aut_u64,
+                trans: 0u16,
+                ntrans: 0u16,
+                pop_len,
+                kind: 0u8,
+                tsize: 0u8,
+                osize: 0u8,
+                one_inp: 0u8,
+                aut_aux,
+            },
+            is_final: true,
+            final_out: 0u64,
+        })
+    }
+    if addr < HEADER_SIZE || addr >= bytes.len() {
+        return .None
+    }
+    let state: u8 = bytes[addr]
+    let tag: u8 = state & 0xc0u8
+    if tag == 0xc0u8 {
+        let cidx: u8 = state & 0x3fu8
+        let one_inp: u8 = if cidx != 0u8 {
+            COMMON_INPUTS_INV[(cidx - 1u8).to_u64()]
+        } else {
+            if addr <= HEADER_SIZE + 1u64 {
+                return .None
+            }
+            bytes[addr - 1u64]
+        }
+        let node_end: u64 = if cidx != 0u8 { addr } else { addr - 1u64 }
+        if node_end <= HEADER_SIZE {
+            return .None
+        }
+        return .Some(DecodedFast {
+            frame: FastFrame {
+                node_addr: addr,
+                node_end,
+                out: out_acc,
+                base_top: 0u64,
+                aut_u64,
+                trans: 0u16,
+                ntrans: 1u16,
+                pop_len,
+                kind: 1u8,
+                tsize: 0u8,
+                osize: 0u8,
+                one_inp,
+                aut_aux,
+            },
+            is_final: false,
+            final_out: 0u64,
+        })
+    }
+    if tag == 0x80u8 {
+        let cidx: u8 = state & 0x3fu8
+        let inp_len: u64 = if cidx != 0u8 { 0u64 } else { 1u64 }
+        let hdr_before: u64 = inp_len + 1u64
+        if addr < HEADER_SIZE + hdr_before {
+            return .None
+        }
+        let one_inp: u8 = if cidx != 0u8 {
+            COMMON_INPUTS_INV[(cidx - 1u8).to_u64()]
+        } else {
+            bytes[addr - 1u64]
+        }
+        let pb: u8 = bytes[addr - hdr_before]
+        let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+        let os: u64 = (pb & 0x0fu8).to_u64()
+        if ts < 1u64 || ts > 8u64 || os > 8u64 {
+            return .None
+        }
+        let total_before: u64 = hdr_before + ts + os
+        if addr < HEADER_SIZE + total_before {
+            return .None
+        }
+        let addrs_top: u64 = addr - hdr_before
+        let node_end: u64 = addr - total_before
+        return .Some(DecodedFast {
+            frame: FastFrame {
+                node_addr: addr,
+                node_end,
+                out: out_acc,
+                base_top: addrs_top,
+                aut_u64,
+                trans: 0u16,
+                ntrans: 1u16,
+                pop_len,
+                kind: 2u8,
+                tsize: ts.to_u8(),
+                osize: os.to_u8(),
+                one_inp,
+                aut_aux,
+            },
+            is_final: false,
+            final_out: 0u64,
+        })
+    }
+    // AnyTrans
+    let is_final: bool = (state & 0x40u8) != 0u8
+    let inline_n: u8 = state & 0x3fu8
+    let ntrans_len: u64 = if inline_n == 0u8 { 1u64 } else { 0u64 }
+    let hdr_before: u64 = ntrans_len + 1u64
+    if addr < HEADER_SIZE + hdr_before {
+        return .None
+    }
+    let nt: u64 = if inline_n != 0u8 {
+        inline_n.to_u64()
+    } else {
+        let rn: u64 = bytes[addr - 1u64].to_u64()
+        if rn == 1u64 { 256u64 } else { rn }
+    }
+    let pb: u8 = bytes[addr - hdr_before]
+    let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+    let os: u64 = (pb & 0x0fu8).to_u64()
+    if ts > 8u64 || os > 8u64 {
+        return .None
+    }
+    if (nt > 0u64 && ts == 0u64) || (nt == 0u64 && ts != 0u64) {
+        return .None
+    }
+    let idx_size: u64 = if ver >= 2u64 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+    let final_out_bytes: u64 = if is_final { os } else { 0u64 }
+    let total_before: u64 = hdr_before + idx_size + nt + (nt * ts) + (nt * os) + final_out_bytes
+    if addr < HEADER_SIZE + total_before {
+        return .None
+    }
+    let inps_top: u64 = addr - hdr_before - idx_size
+    let node_end: u64 = addr - total_before
+    let final_out: u64 = if is_final && os > 0u64 {
+        unpack_uint_fast(bytes, node_end, os)
+    } else {
+        0u64
+    }
+    .Some(DecodedFast {
+        frame: FastFrame {
+            node_addr: addr,
+            node_end,
+            out: out_acc,
+            base_top: inps_top,
+            aut_u64,
+            trans: 0u16,
+            ntrans: nt.to_u16(),
+            pop_len,
+            kind: 3u8,
+            tsize: ts.to_u8(),
+            osize: os.to_u8(),
+            one_inp: 0u8,
+            aut_aux,
+        },
+        is_final,
+        final_out,
+    })
+}
+
+/// Push `f` into cursor-backed `frames[0..depth]`, growing capacity only when needed.
+@overflow(wrap)
+@inline
+priv fn push_fast_frame(mut frames: Vec<FastFrame>, depth: u64, f: FastFrame) -> u64 {
+    if depth == frames.len() {
+        frames.push(f)
+    } else {
+        frames[depth] = f
+    }
+    depth + 1u64
+}
+
+/// Truncate `inp` by `n` trailing bytes in O(1) without error-handling overhead.
+@overflow(wrap)
+@inline
+priv fn pop_inp_bytes(mut inp: std.bytes.Bytes, n: u64) {
+    if n > 0u64 {
+        let cur: u64 = inp.len()
+        let next_len: u64 = if n >= cur { 0u64 } else { cur - n }
+        inp.resize(next_len, 0u8)
+    }
+}
+
+/// Extract the target address of transition `ti` from a decoded `FastFrame`.
+@overflow(wrap)
+@inline
+priv fn frame_trans_addr(f: FastFrame, bytes: [u8], ti: u64) -> Option<u64> {
+    if f.kind == 1u8 {
+        if f.node_end <= HEADER_SIZE { .None } else { .Some(f.node_end - 1u64) }
+    } else {
+        let ts: u64 = f.tsize.to_u64()
+        let at: u64 = if f.kind == 2u8 {
+            f.base_top - ts
+        } else {
+            f.base_top - f.ntrans.to_u64() - (ti + 1u64) * ts
+        }
+        let delta: u64 = unpack_uint_fast(bytes, at, ts)
+        if delta == EMPTY_ADDRESS {
+            .Some(EMPTY_ADDRESS)
+        } else if delta > f.node_end {
+            .None
+        } else {
+            let target: u64 = f.node_end - delta
+            if target < HEADER_SIZE { .None } else { .Some(target) }
+        }
+    }
+}
+
+/// Extract the output value of transition `ti` from a decoded `FastFrame`.
+@overflow(wrap)
+@inline
+priv fn frame_trans_out(f: FastFrame, bytes: [u8], ti: u64) -> u64 {
+    let os: u64 = f.osize.to_u64()
+    if os == 0u64 {
+        0u64
+    } else if f.kind == 2u8 {
+        unpack_uint_fast(bytes, f.base_top - f.tsize.to_u64() - os, os)
+    } else {
+        let nt: u64 = f.ntrans.to_u64()
+        let outs_top: u64 = f.base_top - nt - (nt * f.tsize.to_u64())
+        unpack_uint_fast(bytes, outs_top - (ti + 1u64) * os, os)
+    }
+}
+
+/// Specialized execution path selected once per `RawStream`.
+@derive(Copy, Eq)
+priv enum StreamMode {
+    AlwaysUnbounded,
+    AlwaysBounded,
+    SubseqUnbounded,
+    FastLevUnbounded,
+    General,
 }
 
 /// Lexicographically ordered DFS cursor over a `RawFst` (supports range bounds, prefix jump,
 /// and arbitrary `Automaton` filtering without copying the underlying FST buffer).
 pub struct RawStream {
+    priv mode: StreamMode,
     priv aut: Automaton,
-    priv inp: Vec<u8>,
-    priv initial_output: Option<Output>,
+    priv inp: std.bytes.Bytes,
+    priv initial_output: Option<u64>,
     priv initial_aut: Option<AutomatonState>,
-    priv stack: Vec<StreamFrame>,
+    priv frames: Vec<FastFrame>,
+    priv depth: u64,
+    priv pop_pending: u64,
+    priv gen_states: Vec<AutomatonState>,
+    priv dead_bound: Vec<u8>,
     priv end_at: Bound,
 }
 
@@ -305,13 +1222,88 @@ pub fn RawStream.new(
     move min: Bound,
     move max: Bound,
 ) -> RawStream {
+    let has_min: bool = !(min is .Unbounded)
+    let has_max: bool = !(max is .Unbounded)
+    let mode: StreamMode = match aut {
+        .Always => if has_max { .AlwaysBounded } else { .AlwaysUnbounded },
+        .Subsequence(pat) => if pat.is_empty() {
+            if has_max { .AlwaysBounded } else { .AlwaysUnbounded }
+        } else if !has_min && !has_max {
+            .SubseqUnbounded
+        } else {
+            .General
+        },
+        .Levenshtein(lm) => if lm.is_fast_ascii && !has_min && !has_max {
+            .FastLevUnbounded
+        } else {
+            .General
+        },
+        _ => .General,
+    }
+    let dead_bound: Vec<u8> = if mode == .SubseqUnbounded && fst.verified {
+        let pat_len: u64 = match aut {
+            .Subsequence(pat) => pat.len(),
+            _ => 0u64,
+        }
+        let dlen: u64 = fst.data.len()
+        if pat_len > 0u64 && pat_len <= 250u64 && dlen <= 262_144u64 {
+            std.bytes.Bytes.zeroed(dlen).into_vec()
+        } else {
+            Vec.new<u8>()
+        }
+    } else {
+        Vec.new<u8>()
+    }
     let s: RawStream = RawStream {
+        mode,
         aut,
-        inp: Vec.with_capacity(32u64),
+        inp: std.bytes.Bytes.with_capacity(32u64),
         initial_output: .None,
         initial_aut: .None,
-        stack: Vec.with_capacity(32u64),
+        frames: Vec.with_capacity(32u64),
+        depth: 0u64,
+        pop_pending: 0u64,
+        gen_states: if mode == .General { Vec.with_capacity(32u64) } else { Vec.new<AutomatonState>() },
+        dead_bound,
         end_at: max,
+    }
+    if mode == .SubseqUnbounded {
+        if decode_fast(fst.ver, fst.root_pos, fst.data.view_of(), 0u64, 0u16, 0u64, 0u8) is .Some(df) {
+            if df.frame.ntrans > 0u16 {
+                s.depth = push_fast_frame(mut s.frames, 0u64, df.frame)
+            }
+        }
+        return s
+    }
+    if mode == .FastLevUnbounded {
+        let (st_u64, st_aux) = match s.aut {
+            .Levenshtein(lm) => lev_fast_start(lm),
+            _ => (0u64, 255u8),
+        }
+        if decode_fast(fst.ver, fst.root_pos, fst.data.view_of(), 0u64, 0u16, st_u64, st_aux) is .Some(df) {
+            let root_match: bool = match s.aut {
+                .Levenshtein(lm) => lev_fast_is_match(lm, st_u64, st_aux),
+                _ => false,
+            }
+            if df.is_final && root_match {
+                s.initial_output = .Some(df.final_out)
+            }
+            if df.frame.ntrans > 0u16 {
+                s.depth = push_fast_frame(mut s.frames, 0u64, df.frame)
+            }
+        }
+        return s
+    }
+    if !has_min && (mode == .AlwaysUnbounded || mode == .AlwaysBounded) {
+        if decode_fast(fst.ver, fst.root_pos, fst.data.view_of(), 0u64, 0u16, 0u64, 0u8) is .Some(df) {
+            if df.is_final {
+                s.initial_output = .Some(df.final_out)
+            }
+            if df.frame.ntrans > 0u16 {
+                s.depth = push_fast_frame(mut s.frames, 0u64, df.frame)
+            }
+        }
+        return s
     }
     s.seek_min(fst, move min)
     s
@@ -325,54 +1317,75 @@ pub fn RawStream.new_prefix(
     move aut: Automaton,
     move max: Bound,
 ) -> RawStream {
+    if prefix.is_empty() {
+        return RawStream.new(fst, move aut, .Unbounded, move max)
+    }
+    let has_max: bool = !(max is .Unbounded)
+    let is_always: bool = match aut {
+        .Always => true,
+        .Subsequence(pat) => pat.is_empty(),
+        _ => false,
+    }
+    let mode: StreamMode = if is_always {
+        if has_max { .AlwaysBounded } else { .AlwaysUnbounded }
+    } else {
+        .General
+    }
     let s: RawStream = RawStream {
+        mode,
         aut,
-        inp: Vec.with_capacity(prefix.len() + 16u64),
+        inp: std.bytes.Bytes.with_capacity(prefix.len() + 16u64),
         initial_output: .None,
         initial_aut: .None,
-        stack: Vec.with_capacity(32u64),
+        frames: Vec.with_capacity(32u64),
+        depth: 0u64,
+        pop_pending: 0u64,
+        gen_states: if mode == .General { Vec.with_capacity(32u64) } else { Vec.new<AutomatonState>() },
+        dead_bound: Vec.new<u8>(),
         end_at: max,
-    }
-    if prefix.is_empty() {
-        s.seek_min(fst, .Unbounded)
-        return s
     }
     let bytes: [u8] = fst.data.view_of()
     let .Some(cur) = Node.decode_checked(fst.ver, fst.root_pos, bytes) else { return s }
-    let out: Output = Output.zero()
-    let aut_st: AutomatonState = s.aut.start()
+    let out: u64 = 0u64
+    let aut_st: AutomatonState = if mode == .General { s.aut.start() } else { .Always }
     for i in 0u64..prefix.len() {
-        if !s.aut.can_match(aut_st) {
+        if mode == .General && !s.aut.can_match(aut_st) {
             return s
         }
         let b: u8 = prefix[i]
         let .Some(ti) = cur.find_input(bytes, b) else { return s }
         let .Some(t) = cur.transition_checked(bytes, ti) else { return s }
-        let .Some(next_out) = out.cat_checked(t.out) else { return s }
+        let .Some(next_out_o) = Output.new(out).cat_checked(t.out) else { return s }
         if t.addr != EMPTY_ADDRESS && t.addr >= cur.end {
             return s
         }
         let .Some(next_node) = Node.decode_checked(fst.ver, t.addr, bytes) else { return s }
-        aut_st = s.aut.accept(aut_st, b)
-        out = next_out
+        if mode == .General {
+            aut_st = s.aut.accept(aut_st, b)
+        }
+        out = next_out_o.value()
         cur = next_node
-        s.inp.push(b)
+        s.inp.push_byte(b)
     }
-    if !s.aut.can_match(aut_st) {
+    if mode == .General && !s.aut.can_match(aut_st) {
         return s
     }
-    if cur.is_final {
-        if out.cat_checked(cur.final_output) is .Some(fout) {
-            s.initial_output = .Some(fout)
-            s.initial_aut = .Some(aut_st.clone())
+    if decode_fast(fst.ver, cur.start, bytes, out, 0u16, 0u64, 0u8) is .Some(df) {
+        if df.is_final {
+            if Output.new(out).cat_checked(Output.new(df.final_out)) is .Some(fout) {
+                s.initial_output = .Some(fout.value())
+                if mode == .General {
+                    s.initial_aut = .Some(aut_st.clone())
+                }
+            }
+        }
+        if df.frame.ntrans > 0u16 {
+            s.depth = push_fast_frame(mut s.frames, 0u64, df.frame)
+            if mode == .General {
+                s.gen_states.push(move aut_st)
+            }
         }
     }
-    s.stack.push(StreamFrame {
-        node: cur,
-        trans: 0u64,
-        out,
-        aut_state: move aut_st,
-    })
     s
 }
 
@@ -380,18 +1393,27 @@ pub fn RawStream.new_prefix(
 priv fn RawStream.seek_min(mut s: RawStream, fst: RawFst, move min: Bound) {
     let bytes: [u8] = fst.data.view_of()
     let .Some(root) = Node.decode_checked(fst.ver, fst.root_pos, bytes) else { return }
+    let is_gen: bool = s.mode == .General
     if min.is_empty() {
-        let start_st: AutomatonState = s.aut.start()
-        if min.is_inclusive() && root.is_final {
-            s.initial_output = .Some(root.final_output)
-            s.initial_aut = .Some(start_st.clone())
+        let .Some(df) = decode_fast(fst.ver, root.start, bytes, 0u64, 0u16, 0u64, 0u8) else { return }
+        if is_gen {
+            let start_st: AutomatonState = s.aut.start()
+            if min.is_inclusive() && df.is_final {
+                s.initial_output = .Some(df.final_out)
+                s.initial_aut = .Some(start_st.clone())
+            }
+            if df.frame.ntrans > 0u16 {
+                s.depth = push_fast_frame(mut s.frames, 0u64, df.frame)
+                s.gen_states.push(move start_st)
+            }
+        } else {
+            if min.is_inclusive() && df.is_final {
+                s.initial_output = .Some(df.final_out)
+            }
+            if df.frame.ntrans > 0u16 {
+                s.depth = push_fast_frame(mut s.frames, 0u64, df.frame)
+            }
         }
-        s.stack.push(StreamFrame {
-            node: root,
-            trans: 0u64,
-            out: Output.zero(),
-            aut_state: move start_st,
-        })
         return
     }
     let inclusive: bool = min.is_inclusive()
@@ -401,151 +1423,1224 @@ priv fn RawStream.seek_min(mut s: RawStream, fst: RawFst, move min: Bound) {
         .Unbounded => Vec.new<u8>(),
     }
     let cur: Node = root
-    let out: Output = Output.zero()
-    let aut_st: AutomatonState = s.aut.start()
+    let out: u64 = 0u64
+    let aut_st: AutomatonState = if is_gen { s.aut.start() } else { .Always }
     for ki in 0u64..key.len() {
         let b: u8 = key[ki]
+        let pop_l: u16 = if ki == 0u64 { 0u16 } else { 1u16 }
         match cur.find_input(bytes, b) {
             .Some(ti) => {
                 let .Some(t) = cur.transition_checked(bytes, ti) else {
-                    s.stack.clear()
+                    s.depth = 0u64
+                    s.gen_states.clear()
                     return
                 }
-                let .Some(next_out) = out.cat_checked(t.out) else {
-                    s.stack.clear()
+                let .Some(next_out_o) = Output.new(out).cat_checked(t.out) else {
+                    s.depth = 0u64
+                    s.gen_states.clear()
                     return
                 }
                 if t.addr != EMPTY_ADDRESS && t.addr >= cur.end {
-                    s.stack.clear()
+                    s.depth = 0u64
+                    s.gen_states.clear()
                     return
                 }
                 let .Some(next_node) = Node.decode_checked(fst.ver, t.addr, bytes) else {
-                    s.stack.clear()
+                    s.depth = 0u64
+                    s.gen_states.clear()
                     return
                 }
-                let next_aut: AutomatonState = s.aut.accept(aut_st, b)
-                s.inp.push(b)
-                s.stack.push(StreamFrame {
-                    node: cur,
-                    trans: ti + 1u64,
-                    out,
-                    aut_state: move aut_st,
-                })
-                out = next_out
+                let .Some(df) = decode_fast(fst.ver, cur.start, bytes, out, pop_l, 0u64, 0u8) else {
+                    s.depth = 0u64
+                    s.gen_states.clear()
+                    return
+                }
+                let pushed_f: FastFrame = df.frame
+                pushed_f.trans = (ti + 1u64).to_u16()
+                s.inp.push_byte(b)
+                s.depth = push_fast_frame(mut s.frames, s.depth, pushed_f)
+                if is_gen {
+                    let next_aut: AutomatonState = s.aut.accept(aut_st, b)
+                    s.gen_states.push(move aut_st)
+                    aut_st = move next_aut
+                }
+                out = next_out_o.value()
                 cur = next_node
-                aut_st = move next_aut
             }
             .None => {
                 let gt_idx: u64 = cur.first_input_gt(bytes, b)
-                s.stack.push(StreamFrame {
-                    node: cur,
-                    trans: gt_idx,
-                    out,
-                    aut_state: move aut_st,
-                })
+                let .Some(df) = decode_fast(fst.ver, cur.start, bytes, out, pop_l, 0u64, 0u8) else {
+                    s.depth = 0u64
+                    s.gen_states.clear()
+                    return
+                }
+                let pushed_f: FastFrame = df.frame
+                pushed_f.trans = gt_idx.to_u16()
+                s.depth = push_fast_frame(mut s.frames, s.depth, pushed_f)
+                if is_gen {
+                    s.gen_states.push(move aut_st)
+                }
                 return
             }
         }
     }
-    if !s.stack.is_empty() {
-        let last: u64 = s.stack.len() - 1u64
+    if s.depth > 0u64 {
+        let last: u64 = s.depth - 1u64
         if inclusive {
-            s.stack[last].trans = s.stack[last].trans - 1u64
-            let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
+            s.frames[last].trans = s.frames[last].trans - 1u16
+            pop_inp_bytes(mut s.inp, 1u64)
         } else {
-            s.stack.push(StreamFrame {
-                node: cur,
-                trans: 0u64,
-                out,
-                aut_state: move aut_st,
-            })
+            if decode_fast(fst.ver, cur.start, bytes, out, 1u16, 0u64, 0u8) is .Some(df) {
+                s.depth = push_fast_frame(mut s.frames, s.depth, df.frame)
+                if is_gen {
+                    s.gen_states.push(move aut_st)
+                }
+            }
         }
     }
 }
 
-/// Advance the cursor to the next matching `(key, value)` entry in lexicographic order.
-pub fn RawStream.next(mut s: RawStream, fst: RawFst) -> Option<Entry> {
+/// Borrow the current yielded key slice in place (valid immediately after `raw_stream_advance_in_place` returns `.Some`).
+@inline
+priv fn raw_stream_current_key(s: RawStream) -> [u8] from { s } {
+    s.inp.view_of()
+}
+
+/// Inner fast DFS loop for `.AlwaysUnbounded` with `OneTransNext`/`OneTrans` suffix-chain collapsing
+/// and zero leaf frame pushes.
+@overflow(wrap)
+priv fn step_always_unbounded(
+    fst: RawFst,
+    mut frames: Vec<FastFrame>,
+    mut inp: std.bytes.Bytes,
+    depth_in: u64,
+) -> (Option<u64>, u64, u64) {
+    let bytes: [u8] = fst.data.view_of()
+    let dlen: u64 = bytes.len()
+    let ver: u64 = fst.ver
+    let depth: u64 = depth_in
+    while depth > 0u64 {
+        let top: u64 = depth - 1u64
+        let f: FastFrame = frames[top]
+        let ti: u64 = f.trans.to_u64()
+        let nt: u64 = f.ntrans.to_u64()
+        if ti >= nt {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        frames[top].trans = (ti + 1u64).to_u16()
+        let inp_b: u8 = if f.kind == 3u8 { bytes[f.base_top - 1u64 - ti] } else { f.one_inp }
+        let .Some(taddr_init) = frame_trans_addr(f, bytes, ti) else {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if taddr_init != EMPTY_ADDRESS && taddr_init >= f.node_end {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        let tout: u64 = frame_trans_out(f, bytes, ti)
+        let next_out: u64 = f.out + tout
+        if next_out < f.out {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        inp.push_byte(inp_b)
+        let pushed: u64 = 1u64
+        let cur_addr: u64 = taddr_init
+        let chain_ok: bool = true
+        // Collapse non-final single-transition chains directly into `inp` with zero frame pushes.
+        while cur_addr != EMPTY_ADDRESS && pushed < 60_000u64 {
+            if cur_addr < HEADER_SIZE || cur_addr >= dlen {
+                chain_ok = false
+                break
+            }
+            let st: u8 = bytes[cur_addr]
+            let tag: u8 = st & 0xc0u8
+            if tag == 0xc0u8 {
+                let cidx: u8 = st & 0x3fu8
+                if cidx != 0u8 {
+                    if cur_addr <= HEADER_SIZE {
+                        chain_ok = false
+                        break
+                    }
+                    inp.push_byte(COMMON_INPUTS_INV[(cidx - 1u8).to_u64()])
+                    cur_addr = cur_addr - 1u64
+                } else {
+                    if cur_addr <= HEADER_SIZE + 1u64 {
+                        chain_ok = false
+                        break
+                    }
+                    inp.push_byte(bytes[cur_addr - 1u64])
+                    cur_addr = cur_addr - 2u64
+                }
+                pushed += 1u64
+                continue
+            }
+            if tag == 0x80u8 {
+                let cidx: u8 = st & 0x3fu8
+                let inp_len: u64 = if cidx != 0u8 { 0u64 } else { 1u64 }
+                let hdr_before: u64 = inp_len + 1u64
+                if cur_addr < HEADER_SIZE + hdr_before {
+                    chain_ok = false
+                    break
+                }
+                let cb: u8 = if cidx != 0u8 {
+                    COMMON_INPUTS_INV[(cidx - 1u8).to_u64()]
+                } else {
+                    bytes[cur_addr - 1u64]
+                }
+                let pb: u8 = bytes[cur_addr - hdr_before]
+                let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+                let os: u64 = (pb & 0x0fu8).to_u64()
+                if ts < 1u64 || ts > 8u64 || os > 8u64 {
+                    chain_ok = false
+                    break
+                }
+                let total_before: u64 = hdr_before + ts + os
+                if cur_addr < HEADER_SIZE + total_before {
+                    chain_ok = false
+                    break
+                }
+                let nend: u64 = cur_addr - total_before
+                let delta: u64 = unpack_uint_fast(bytes, cur_addr - hdr_before - ts, ts)
+                if os != 0u64 {
+                    let ov: u64 = unpack_uint_fast(bytes, nend, os)
+                    let sum_o: u64 = next_out + ov
+                    if sum_o < next_out {
+                        chain_ok = false
+                        break
+                    }
+                    next_out = sum_o
+                }
+                if delta == EMPTY_ADDRESS {
+                    cur_addr = EMPTY_ADDRESS
+                } else {
+                    if delta > nend {
+                        chain_ok = false
+                        break
+                    }
+                    let tgt: u64 = nend - delta
+                    if tgt < HEADER_SIZE {
+                        chain_ok = false
+                        break
+                    }
+                    cur_addr = tgt
+                }
+                inp.push_byte(cb)
+                pushed += 1u64
+                continue
+            }
+            break
+        }
+        if !chain_ok {
+            pop_inp_bytes(mut inp, pushed)
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if cur_addr == EMPTY_ADDRESS {
+            return (.Some(next_out), depth, pushed)
+        }
+        let .Some(df) = decode_fast(ver, cur_addr, bytes, next_out, pushed.to_u16(), 0u64, 0u8) else {
+            pop_inp_bytes(mut inp, pushed)
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if df.frame.ntrans > 0u16 {
+            depth = push_fast_frame(mut frames, depth, df.frame)
+        }
+        if df.is_final {
+            let fv: u64 = next_out + df.final_out
+            if fv >= next_out {
+                let pend: u64 = if df.frame.ntrans > 0u16 { 0u64 } else { pushed }
+                return (.Some(fv), depth, pend)
+            }
+        }
+        if df.frame.ntrans == 0u16 {
+            pop_inp_bytes(mut inp, pushed)
+        }
+    }
+    (.None, 0u64, 0u64)
+}
+
+/// Inner fast DFS loop for `.AlwaysBounded` (checking `end_at` upper bound on every descent).
+@overflow(wrap)
+priv fn step_always_bounded(
+    end_at: Bound,
+    fst: RawFst,
+    mut frames: Vec<FastFrame>,
+    mut inp: std.bytes.Bytes,
+    depth_in: u64,
+) -> (Option<u64>, u64, u64) {
+    let bytes: [u8] = fst.data.view_of()
+    let ver: u64 = fst.ver
+    let depth: u64 = depth_in
+    while depth > 0u64 {
+        let top: u64 = depth - 1u64
+        let f: FastFrame = frames[top]
+        let ti: u64 = f.trans.to_u64()
+        let nt: u64 = f.ntrans.to_u64()
+        if ti >= nt {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        frames[top].trans = (ti + 1u64).to_u16()
+        let inp_b: u8 = if f.kind == 3u8 { bytes[f.base_top - 1u64 - ti] } else { f.one_inp }
+        let .Some(taddr) = frame_trans_addr(f, bytes, ti) else {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if taddr != EMPTY_ADDRESS && taddr >= f.node_end {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        let tout: u64 = frame_trans_out(f, bytes, ti)
+        let next_out: u64 = f.out + tout
+        if next_out < f.out {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        inp.push_byte(inp_b)
+        if end_at.exceeded_by(inp.view_of()) {
+            return (.None, 0u64, 0u64)
+        }
+        if taddr == EMPTY_ADDRESS {
+            return (.Some(next_out), depth, 1u64)
+        }
+        let .Some(df) = decode_fast(ver, taddr, bytes, next_out, 1u16, 0u64, 0u8) else {
+            pop_inp_bytes(mut inp, 1u64)
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if df.frame.ntrans > 0u16 {
+            depth = push_fast_frame(mut frames, depth, df.frame)
+        }
+        if df.is_final {
+            let fv: u64 = next_out + df.final_out
+            if fv >= next_out {
+                let pend: u64 = if df.frame.ntrans > 0u16 { 0u64 } else { 1u64 }
+                return (.Some(fv), depth, pend)
+            }
+        }
+        if df.frame.ntrans == 0u16 {
+            pop_inp_bytes(mut inp, 1u64)
+        }
+    }
+    (.None, 0u64, 0u64)
+}
+
+/// Register-only probe of a chain of `OneTransNext` (`0xc0`) and `OneTrans` (`0x80`) nodes for
+/// `SubseqUnbounded`. Returns `(alive, end_addr, end_pos, steps)`.
+/// Skips `out` decoding, `inp` pushes, and stack allocation completely on dead chains.
+@overflow(wrap)
+@inline
+priv fn probe_subseq_chain(
+    bytes: [u8],
+    pat: [u8],
+    dead_bound: [u8],
+    use_dead: bool,
+    start_addr: u64,
+    start_pos: u64,
+) -> (bool, u64, u64, u64) {
+    let dlen: u64 = bytes.len()
+    let pat_len: u64 = pat.len()
+    let c_addr: u64 = start_addr
+    let c_pos: u64 = start_pos
+    let steps: u64 = 0u64
+    while steps < 60_000u64 && c_addr >= HEADER_SIZE && c_addr < dlen {
+        let st: u8 = bytes[c_addr]
+        let tag: u8 = st & 0xc0u8
+        if tag == 0xc0u8 {
+            if use_dead && c_pos < pat_len && (c_pos + 1u64) <= dead_bound[c_addr].to_u64() {
+                return (false, 0u64, c_pos, steps)
+            }
+            let cidx: u8 = st & 0x3fu8
+            let cb: u8 = if cidx != 0u8 {
+                if c_addr <= HEADER_SIZE {
+                    return (false, 0u64, c_pos, steps)
+                }
+                c_addr = c_addr - 1u64
+                COMMON_INPUTS_INV[(cidx - 1u8).to_u64()]
+            } else {
+                if c_addr <= HEADER_SIZE + 1u64 {
+                    return (false, 0u64, c_pos, steps)
+                }
+                let b2: u8 = bytes[c_addr - 1u64]
+                c_addr = c_addr - 2u64
+                b2
+            }
+            steps += 1u64
+            if c_pos < pat_len && pat[c_pos] == cb {
+                c_pos += 1u64
+            }
+            continue
+        }
+        if tag == 0x80u8 {
+            if use_dead && c_pos < pat_len && (c_pos + 1u64) <= dead_bound[c_addr].to_u64() {
+                return (false, 0u64, c_pos, steps)
+            }
+            let cidx: u8 = st & 0x3fu8
+            let inp_len: u64 = if cidx != 0u8 { 0u64 } else { 1u64 }
+            let hdr_before: u64 = inp_len + 1u64
+            if c_addr < HEADER_SIZE + hdr_before {
+                return (false, 0u64, c_pos, steps)
+            }
+            let cb: u8 = if cidx != 0u8 {
+                COMMON_INPUTS_INV[(cidx - 1u8).to_u64()]
+            } else {
+                bytes[c_addr - 1u64]
+            }
+            let pb: u8 = bytes[c_addr - hdr_before]
+            let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+            let os: u64 = (pb & 0x0fu8).to_u64()
+            if ts < 1u64 || ts > 8u64 || os > 8u64 {
+                return (false, 0u64, c_pos, steps)
+            }
+            let total_before: u64 = hdr_before + ts + os
+            if c_addr < HEADER_SIZE + total_before {
+                return (false, 0u64, c_pos, steps)
+            }
+            let nend: u64 = c_addr - total_before
+            let delta: u64 = unpack_uint_fast(bytes, c_addr - hdr_before - ts, ts)
+            if delta == EMPTY_ADDRESS {
+                c_addr = EMPTY_ADDRESS
+            } else {
+                if delta > nend {
+                    return (false, 0u64, c_pos, steps)
+                }
+                let tgt: u64 = nend - delta
+                if tgt < HEADER_SIZE {
+                    return (false, 0u64, c_pos, steps)
+                }
+                c_addr = tgt
+            }
+            steps += 1u64
+            if c_pos < pat_len && pat[c_pos] == cb {
+                c_pos += 1u64
+            }
+            continue
+        }
+        break
+    }
+    if c_addr == EMPTY_ADDRESS {
+        (c_pos == pat_len, EMPTY_ADDRESS, c_pos, steps)
+    } else if use_dead && c_pos < pat_len && c_addr < dlen && (c_pos + 1u64) <= dead_bound[c_addr].to_u64() {
+        (false, c_addr, c_pos, steps)
+    } else {
+        (true, c_addr, c_pos, steps)
+    }
+}
+
+/// Replay a verified-alive `OneTransNext`/`OneTrans` chain of `steps` nodes starting at `start_addr`,
+/// pushing input bytes to `inp` and summing transition outputs into `out_acc`.
+@overflow(wrap)
+priv fn replay_subseq_chain(
+    bytes: [u8],
+    start_addr: u64,
+    out_in: u64,
+    steps: u64,
+    mut inp: std.bytes.Bytes,
+) -> Option<u64> {
+    let cur_addr: u64 = start_addr
+    let out_acc: u64 = out_in
+    let k: u64 = 0u64
+    while k < steps {
+        let st: u8 = bytes[cur_addr]
+        let tag: u8 = st & 0xc0u8
+        if tag == 0xc0u8 {
+            let cidx: u8 = st & 0x3fu8
+            if cidx != 0u8 {
+                inp.push_byte(COMMON_INPUTS_INV[(cidx - 1u8).to_u64()])
+                cur_addr = cur_addr - 1u64
+            } else {
+                inp.push_byte(bytes[cur_addr - 1u64])
+                cur_addr = cur_addr - 2u64
+            }
+        } else {
+            let cidx: u8 = st & 0x3fu8
+            let inp_len: u64 = if cidx != 0u8 { 0u64 } else { 1u64 }
+            let hdr_before: u64 = inp_len + 1u64
+            let cb: u8 = if cidx != 0u8 {
+                COMMON_INPUTS_INV[(cidx - 1u8).to_u64()]
+            } else {
+                bytes[cur_addr - 1u64]
+            }
+            let pb: u8 = bytes[cur_addr - hdr_before]
+            let ts: u64 = ((pb & 0xf0u8) >> 4).to_u64()
+            let os: u64 = (pb & 0x0fu8).to_u64()
+            let total_before: u64 = hdr_before + ts + os
+            let nend: u64 = cur_addr - total_before
+            let delta: u64 = unpack_uint_fast(bytes, cur_addr - hdr_before - ts, ts)
+            if os != 0u64 {
+                let ov: u64 = unpack_uint_fast(bytes, nend, os)
+                let sum_o: u64 = out_acc + ov
+                if sum_o < out_acc {
+                    return .None
+                }
+                out_acc = sum_o
+            }
+            inp.push_byte(cb)
+            cur_addr = if delta == EMPTY_ADDRESS { EMPTY_ADDRESS } else { nend - delta }
+        }
+        k += 1u64
+    }
+    .Some(out_acc)
+}
+
+/// Inner fast DFS loop for unbounded `Automaton.Subsequence` with monotone DAG dead-subtree
+/// memoization (`dead_bound[addr] = max_dead_pos + 1`), register-hoisted `AnyTrans` scanning,
+/// and zero-allocation speculative `OneTransNext`/`OneTrans` chain probing.
+@overflow(wrap)
+priv fn step_subseq_unbounded(
+    pat: [u8],
+    fst: RawFst,
+    mut frames: Vec<FastFrame>,
+    mut inp: std.bytes.Bytes,
+    mut dead_bound: Vec<u8>,
+    depth_in: u64,
+) -> (Option<u64>, u64, u64) {
+    let bytes: [u8] = fst.data.view_of()
+    let dlen: u64 = bytes.len()
+    let ver: u64 = fst.ver
+    let pat_len: u64 = pat.len()
+    let use_dead: bool = !dead_bound.is_empty()
+    let depth: u64 = depth_in
+    while depth > 0u64 {
+        let top: u64 = depth - 1u64
+        let f: FastFrame = frames[top]
+        let ti: u64 = f.trans.to_u64()
+        let nt: u64 = f.ntrans.to_u64()
+        if ti >= nt {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            if f.aut_aux != 0u8 {
+                if depth > 0u64 {
+                    frames[depth - 1u64].aut_aux = 1u8
+                }
+            } else if use_dead && f.aut_u64 < pat_len && f.node_addr != EMPTY_ADDRESS {
+                let bnd: u8 = (f.aut_u64 + 1u64).to_u8()
+                if bnd > dead_bound[f.node_addr] {
+                    dead_bound[f.node_addr] = bnd
+                }
+            }
+            continue
+        }
+        let cur_pos: u64 = f.aut_u64
+        // Fast register-hoisted inner scan for `AnyTrans` nodes still matching `pat[cur_pos..]`:
+        // skips dead leaves, memoized dead subtrees, and dead single-trans chains without touching `frames[top]`.
+        if f.kind == 3u8 && cur_pos < pat_len {
+            let want: u8 = pat[cur_pos]
+            let ts: u64 = f.tsize.to_u64()
+            let node_end: u64 = f.node_end
+            let inp_p: u64 = f.base_top - 1u64 - ti
+            let addr_p: u64 = f.base_top - nt - (ti + 1u64) * ts
+            let live_ti: u64 = nt
+            let live_inp: u8 = 0u8
+            let live_addr: u64 = 0u64
+            let live_pos: u64 = cur_pos
+            let live_steps: u64 = 0u64
+            let live_end_addr: u64 = 0u64
+            let corrupt: bool = false
+            while ti < nt {
+                let inp_b: u8 = bytes[inp_p]
+                let next_pos: u64 = if inp_b == want { cur_pos + 1u64 } else { cur_pos }
+                let delta: u64 = unpack_uint_fast(bytes, addr_p, ts)
+                let taddr: u64 = if delta == EMPTY_ADDRESS {
+                    EMPTY_ADDRESS
+                } else if delta > node_end {
+                    corrupt = true
+                    break
+                } else {
+                    let tgt: u64 = node_end - delta
+                    if tgt < HEADER_SIZE || tgt >= node_end {
+                        corrupt = true
+                        break
+                    }
+                    tgt
+                }
+                if taddr == EMPTY_ADDRESS {
+                    if next_pos < pat_len {
+                        ti += 1u64
+                        inp_p -= 1u64
+                        addr_p -= ts
+                        continue
+                    }
+                    live_ti = ti
+                    live_inp = inp_b
+                    live_addr = EMPTY_ADDRESS
+                    live_pos = next_pos
+                    break
+                }
+                if use_dead && next_pos < pat_len && (next_pos + 1u64) <= dead_bound[taddr].to_u64() {
+                    ti += 1u64
+                    inp_p -= 1u64
+                    addr_p -= ts
+                    continue
+                }
+                if next_pos < pat_len && taddr >= HEADER_SIZE && taddr < dlen && (bytes[taddr] & 0x80u8) != 0u8 {
+                    let probed: (bool, u64, u64, u64) = probe_subseq_chain(
+                        bytes,
+                        pat,
+                        dead_bound.view_of(),
+                        use_dead,
+                        taddr,
+                        next_pos,
+                    )
+                    if !probed.0 {
+                        if use_dead {
+                            let bnd: u8 = (next_pos + 1u64).to_u8()
+                            if bnd > dead_bound[taddr] {
+                                dead_bound[taddr] = bnd
+                            }
+                        }
+                        ti += 1u64
+                        inp_p -= 1u64
+                        addr_p -= ts
+                        continue
+                    }
+                    live_ti = ti
+                    live_inp = inp_b
+                    live_addr = taddr
+                    live_end_addr = probed.1
+                    live_pos = probed.2
+                    live_steps = probed.3
+                    break
+                }
+                live_ti = ti
+                live_inp = inp_b
+                live_addr = taddr
+                live_pos = next_pos
+                break
+            }
+            if corrupt || live_ti >= nt {
+                // Entire remaining `AnyTrans` node finished with no more live children.
+                depth = top
+                pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                if f.aut_aux != 0u8 {
+                    if depth > 0u64 {
+                        frames[depth - 1u64].aut_aux = 1u8
+                    }
+                } else if !corrupt && use_dead && f.node_addr != EMPTY_ADDRESS {
+                    let bnd: u8 = (cur_pos + 1u64).to_u8()
+                    if bnd > dead_bound[f.node_addr] {
+                        dead_bound[f.node_addr] = bnd
+                    }
+                }
+                continue
+            }
+            frames[top].trans = (live_ti + 1u64).to_u16()
+            let tout: u64 = frame_trans_out(f, bytes, live_ti)
+            let next_out: u64 = f.out + tout
+            if next_out < f.out {
+                depth = top
+                pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                continue
+            }
+            if live_addr == EMPTY_ADDRESS {
+                frames[top].aut_aux = 1u8
+                inp.push_byte(live_inp)
+                return (.Some(next_out), depth, 1u64)
+            }
+            if live_steps > 0u64 {
+                let pre_len: u64 = inp.len()
+                inp.push_byte(live_inp)
+                let .Some(chain_out) = replay_subseq_chain(bytes, live_addr, next_out, live_steps, mut inp) else {
+                    inp.resize(pre_len, 0u8)
+                    depth = top
+                    pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                    continue
+                }
+                let total_pushed: u64 = 1u64 + live_steps
+                if live_end_addr == EMPTY_ADDRESS {
+                    frames[top].aut_aux = 1u8
+                    return (.Some(chain_out), depth, total_pushed)
+                }
+                let .Some(df) = decode_fast(
+                    ver,
+                    live_end_addr,
+                    bytes,
+                    chain_out,
+                    total_pushed.to_u16(),
+                    live_pos,
+                    0u8,
+                ) else {
+                    inp.resize(pre_len, 0u8)
+                    depth = top
+                    pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                    continue
+                }
+                let matched_here: bool = df.is_final && live_pos == pat_len
+                if df.frame.ntrans == 0u16 && !matched_here {
+                    inp.resize(pre_len, 0u8)
+                    if use_dead && live_pos < pat_len {
+                        let bnd_c: u8 = (live_pos + 1u64).to_u8()
+                        if bnd_c > dead_bound[live_end_addr] {
+                            dead_bound[live_end_addr] = bnd_c
+                        }
+                        let bnd_t: u8 = (cur_pos + 1u64).to_u8()
+                        if bnd_t > dead_bound[live_addr] {
+                            dead_bound[live_addr] = bnd_t
+                        }
+                    }
+                    continue
+                }
+                let nf: FastFrame = df.frame
+                if matched_here {
+                    frames[top].aut_aux = 1u8
+                    nf.aut_aux = 1u8
+                }
+                if nf.ntrans > 0u16 {
+                    depth = push_fast_frame(mut frames, depth, nf)
+                }
+                if matched_here {
+                    let fv: u64 = chain_out + df.final_out
+                    if fv >= chain_out {
+                        let pend: u64 = if nf.ntrans > 0u16 { 0u64 } else { total_pushed }
+                        return (.Some(fv), depth, pend)
+                    }
+                }
+                if nf.ntrans == 0u16 {
+                    inp.resize(pre_len, 0u8)
+                }
+                continue
+            }
+            if live_pos == pat_len {
+                // Just completed the subsequence match on this edge: collapse any single-trans suffix!
+                inp.push_byte(live_inp)
+                let pushed: u64 = 1u64
+                let cur_addr: u64 = live_addr
+                let ok: bool = true
+                while cur_addr != EMPTY_ADDRESS && pushed < 60_000u64 {
+                    if cur_addr < HEADER_SIZE || cur_addr >= dlen {
+                        ok = false
+                        break
+                    }
+                    let st: u8 = bytes[cur_addr]
+                    if (st & 0xc0u8) != 0xc0u8 {
+                        break
+                    }
+                    let cidx: u8 = st & 0x3fu8
+                    if cidx != 0u8 {
+                        if cur_addr <= HEADER_SIZE { ok = false; break }
+                        inp.push_byte(COMMON_INPUTS_INV[(cidx - 1u8).to_u64()])
+                        cur_addr = cur_addr - 1u64
+                    } else {
+                        if cur_addr <= HEADER_SIZE + 1u64 { ok = false; break }
+                        inp.push_byte(bytes[cur_addr - 1u64])
+                        cur_addr = cur_addr - 2u64
+                    }
+                    pushed += 1u64
+                }
+                if !ok {
+                    pop_inp_bytes(mut inp, pushed)
+                    depth = top
+                    pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                    continue
+                }
+                if cur_addr == EMPTY_ADDRESS {
+                    frames[top].aut_aux = 1u8
+                    return (.Some(next_out), depth, pushed)
+                }
+                let .Some(df) = decode_fast(ver, cur_addr, bytes, next_out, pushed.to_u16(), pat_len, 1u8) else {
+                    pop_inp_bytes(mut inp, pushed)
+                    depth = top
+                    pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                    continue
+                }
+                if df.is_final {
+                    frames[top].aut_aux = 1u8
+                }
+                if df.frame.ntrans > 0u16 {
+                    depth = push_fast_frame(mut frames, depth, df.frame)
+                }
+                if df.is_final {
+                    let fv: u64 = next_out + df.final_out
+                    if fv >= next_out {
+                        let pend: u64 = if df.frame.ntrans > 0u16 { 0u64 } else { pushed }
+                        return (.Some(fv), depth, pend)
+                    }
+                }
+                if df.frame.ntrans == 0u16 {
+                    pop_inp_bytes(mut inp, pushed)
+                }
+                continue
+            }
+            let .Some(df) = decode_fast(ver, live_addr, bytes, next_out, 1u16, live_pos, 0u8) else {
+                depth = top
+                pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                continue
+            }
+            if df.frame.ntrans == 0u16 {
+                if use_dead {
+                    let bnd: u8 = (live_pos + 1u64).to_u8()
+                    if bnd > dead_bound[live_addr] {
+                        dead_bound[live_addr] = bnd
+                    }
+                }
+                continue
+            }
+            inp.push_byte(live_inp)
+            depth = push_fast_frame(mut frames, depth, df.frame)
+            continue
+        }
+        // Already matched (`cur_pos == pat_len`) or single-transition root/fallback frame.
+        frames[top].trans = (ti + 1u64).to_u16()
+        let inp_b: u8 = if f.kind == 3u8 { bytes[f.base_top - 1u64 - ti] } else { f.one_inp }
+        let next_pos: u64 = if cur_pos < pat_len && pat[cur_pos] == inp_b { cur_pos + 1u64 } else { cur_pos }
+        let .Some(taddr) = frame_trans_addr(f, bytes, ti) else {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if taddr != EMPTY_ADDRESS && taddr >= f.node_end {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if taddr == EMPTY_ADDRESS {
+            if next_pos < pat_len {
+                continue
+            }
+            let tout: u64 = frame_trans_out(f, bytes, ti)
+            let next_out: u64 = f.out + tout
+            if next_out < f.out {
+                depth = top
+                pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                continue
+            }
+            frames[top].aut_aux = 1u8
+            inp.push_byte(inp_b)
+            return (.Some(next_out), depth, 1u64)
+        }
+        if use_dead && next_pos < pat_len && (next_pos + 1u64) <= dead_bound[taddr].to_u64() {
+            continue
+        }
+        let tout: u64 = frame_trans_out(f, bytes, ti)
+        let next_out: u64 = f.out + tout
+        if next_out < f.out {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if next_pos == pat_len {
+            inp.push_byte(inp_b)
+            let pushed: u64 = 1u64
+            let cur_addr: u64 = taddr
+            let ok: bool = true
+            while cur_addr != EMPTY_ADDRESS && pushed < 60_000u64 {
+                if cur_addr < HEADER_SIZE || cur_addr >= dlen {
+                    ok = false
+                    break
+                }
+                let st: u8 = bytes[cur_addr]
+                if (st & 0xc0u8) != 0xc0u8 {
+                    break
+                }
+                let cidx: u8 = st & 0x3fu8
+                if cidx != 0u8 {
+                    if cur_addr <= HEADER_SIZE { ok = false; break }
+                    inp.push_byte(COMMON_INPUTS_INV[(cidx - 1u8).to_u64()])
+                    cur_addr = cur_addr - 1u64
+                } else {
+                    if cur_addr <= HEADER_SIZE + 1u64 { ok = false; break }
+                    inp.push_byte(bytes[cur_addr - 1u64])
+                    cur_addr = cur_addr - 2u64
+                }
+                pushed += 1u64
+            }
+            if !ok {
+                pop_inp_bytes(mut inp, pushed)
+                depth = top
+                pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                continue
+            }
+            if cur_addr == EMPTY_ADDRESS {
+                frames[top].aut_aux = 1u8
+                return (.Some(next_out), depth, pushed)
+            }
+            let .Some(df) = decode_fast(ver, cur_addr, bytes, next_out, pushed.to_u16(), pat_len, 1u8) else {
+                pop_inp_bytes(mut inp, pushed)
+                depth = top
+                pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                continue
+            }
+            if df.is_final {
+                frames[top].aut_aux = 1u8
+            }
+            if df.frame.ntrans > 0u16 {
+                depth = push_fast_frame(mut frames, depth, df.frame)
+            }
+            if df.is_final {
+                let fv: u64 = next_out + df.final_out
+                if fv >= next_out {
+                    let pend: u64 = if df.frame.ntrans > 0u16 { 0u64 } else { pushed }
+                    return (.Some(fv), depth, pend)
+                }
+            }
+            if df.frame.ntrans == 0u16 {
+                pop_inp_bytes(mut inp, pushed)
+            }
+            continue
+        }
+        let .Some(df) = decode_fast(ver, taddr, bytes, next_out, 1u16, next_pos, 0u8) else {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if df.frame.ntrans == 0u16 {
+            if use_dead {
+                let bnd: u8 = (next_pos + 1u64).to_u8()
+                if bnd > dead_bound[taddr] {
+                    dead_bound[taddr] = bnd
+                }
+            }
+            continue
+        }
+        inp.push_byte(inp_b)
+        depth = push_fast_frame(mut frames, depth, df.frame)
+    }
+    (.None, 0u64, 0u64)
+}
+
+/// Inner fast DFS loop for unbounded fast ASCII `Levenshtein` (`len <= 31, d <= 2`):
+/// register-packed 2-bit DP auto-promoting to O(1) `live_mask`, register-hoisted `AnyTrans`
+/// transition scanning, and direct exact-suffix lookup whenever a single bit remains in `live_mask`.
+@overflow(wrap)
+priv fn step_fast_lev_unbounded(
+    lm: LevenshteinMatcher,
+    fst: RawFst,
+    mut frames: Vec<FastFrame>,
+    mut inp: std.bytes.Bytes,
+    depth_in: u64,
+) -> (Option<u64>, u64, u64) {
+    let bytes: [u8] = fst.data.view_of()
+    let ver: u64 = fst.ver
+    let verified: bool = fst.verified
+    let syms: [u32] = lm.query_syms.view_of()
+    let m_len: u64 = syms.len()
+    let depth: u64 = depth_in
+    while depth > 0u64 {
+        let top: u64 = depth - 1u64
+        let f: FastFrame = frames[top]
+        let ti: u64 = f.trans.to_u64()
+        let nt: u64 = f.ntrans.to_u64()
+        if ti >= nt || f.aut_aux == 255u8 {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        // Single-bit `live_mask` at frame entry (`ti == 0`): exact-suffix walk directly!
+        if ti == 0u64 && f.aut_aux == 1u8 && (f.aut_u64 & (f.aut_u64 - 1u64)) == 0u64 {
+            let p: u64 = ctz_u64(f.aut_u64)
+            depth = top
+            if p >= m_len {
+                pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                continue
+            }
+            if raw_walk_get_u32_ascii(ver, verified, bytes, f.node_addr, f.out, syms, p) is .Some(val) {
+                let k: u64 = p
+                while k < m_len {
+                    inp.push_byte(syms[k].to_u8())
+                    k += 1u64
+                }
+                return (.Some(val), depth, f.pop_len.to_u64() + (m_len - p))
+            }
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        // Register-hoisted scan skipping dead transitions on `AnyTrans` without reloading `frames[top]`.
+        let inp_b: u8 = 0u8
+        let n_u64: u64 = 0u64
+        let n_aux: u8 = 255u8
+        if f.kind == 3u8 {
+            let inp_p: u64 = f.base_top - 1u64 - ti
+            let f_u64: u64 = f.aut_u64
+            let f_aux: u8 = f.aut_aux
+            while ti < nt {
+                let b: u8 = bytes[inp_p]
+                let step_r: (u64, u8) = lev_fast_accept(lm, f_u64, f_aux, b)
+                if step_r.1 != 255u8 {
+                    inp_b = b
+                    n_u64 = step_r.0
+                    n_aux = step_r.1
+                    break
+                }
+                ti += 1u64
+                inp_p -= 1u64
+            }
+            if n_aux == 255u8 {
+                depth = top
+                pop_inp_bytes(mut inp, f.pop_len.to_u64())
+                continue
+            }
+            frames[top].trans = (ti + 1u64).to_u16()
+        } else {
+            frames[top].trans = (ti + 1u64).to_u16()
+            inp_b = f.one_inp
+            let step_r: (u64, u8) = lev_fast_accept(lm, f.aut_u64, f.aut_aux, inp_b)
+            n_u64 = step_r.0
+            n_aux = step_r.1
+            if n_aux == 255u8 {
+                continue
+            }
+        }
+        let .Some(taddr) = frame_trans_addr(f, bytes, ti) else {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if taddr != EMPTY_ADDRESS && taddr >= f.node_end {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        let tout: u64 = frame_trans_out(f, bytes, ti)
+        let next_out: u64 = f.out + tout
+        if next_out < f.out {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        // 1-bit `live_mask` exact-suffix shortcut right on transition (zero frames pushed!).
+        if n_aux == 1u8 && (n_u64 & (n_u64 - 1u64)) == 0u64 {
+            let p: u64 = ctz_u64(n_u64)
+            if raw_walk_get_u32_ascii(ver, verified, bytes, taddr, next_out, syms, p) is .Some(val) {
+                inp.push_byte(inp_b)
+                let k: u64 = p
+                while k < m_len {
+                    inp.push_byte(syms[k].to_u8())
+                    k += 1u64
+                }
+                return (.Some(val), depth, 1u64 + (m_len - p))
+            }
+            continue
+        }
+        if taddr == EMPTY_ADDRESS {
+            if lev_fast_is_match(lm, n_u64, n_aux) {
+                inp.push_byte(inp_b)
+                return (.Some(next_out), depth, 1u64)
+            }
+            continue
+        }
+        let .Some(df) = decode_fast(ver, taddr, bytes, next_out, 1u16, n_u64, n_aux) else {
+            depth = top
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        let matched: bool = df.is_final && lev_fast_is_match(lm, n_u64, n_aux)
+        if df.frame.ntrans == 0u16 && !matched {
+            continue
+        }
+        inp.push_byte(inp_b)
+        if df.frame.ntrans > 0u16 {
+            depth = push_fast_frame(mut frames, depth, df.frame)
+        }
+        if matched {
+            let fv: u64 = next_out + df.final_out
+            if fv >= next_out {
+                let pend: u64 = if df.frame.ntrans > 0u16 { 0u64 } else { 1u64 }
+                return (.Some(fv), depth, pend)
+            }
+        }
+        if df.frame.ntrans == 0u16 {
+            pop_inp_bytes(mut inp, 1u64)
+        }
+    }
+    (.None, 0u64, 0u64)
+}
+
+/// General DFS loop for arbitrary `Automaton` / bounded queries, keeping `gen_states` in lockstep
+/// with `frames[0..depth]` and pruning dead states before decoding child nodes.
+@overflow(wrap)
+priv fn step_general(
+    aut: Automaton,
+    end_at: Bound,
+    fst: RawFst,
+    mut frames: Vec<FastFrame>,
+    mut gen_states: Vec<AutomatonState>,
+    mut inp: std.bytes.Bytes,
+    depth_in: u64,
+) -> (Option<u64>, u64, u64) {
+    let bytes: [u8] = fst.data.view_of()
+    let ver: u64 = fst.ver
+    let depth: u64 = depth_in
+    while depth > 0u64 {
+        let top: u64 = depth - 1u64
+        let f: FastFrame = frames[top]
+        let ti: u64 = f.trans.to_u64()
+        let nt: u64 = f.ntrans.to_u64()
+        if ti >= nt || !aut.can_match(gen_states[top]) {
+            depth = top
+            let _ = try { gen_states.pop()? } catch { std.NotFound => AutomatonState.Always }
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        frames[top].trans = (ti + 1u64).to_u16()
+        let inp_b: u8 = if f.kind == 3u8 { bytes[f.base_top - 1u64 - ti] } else { f.one_inp }
+        let next_aut: AutomatonState = aut.accept(gen_states[top], inp_b)
+        let matched: bool = aut.is_match(next_aut)
+        let can_cont: bool = aut.can_match(next_aut)
+        // Even if dead, we must still check upper bound if `end_at` is set; if unbounded, prune immediately!
+        if !matched && !can_cont && (end_at is .Unbounded) {
+            continue
+        }
+        let .Some(taddr) = frame_trans_addr(f, bytes, ti) else {
+            depth = top
+            let _ = try { gen_states.pop()? } catch { std.NotFound => AutomatonState.Always }
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        if taddr != EMPTY_ADDRESS && taddr >= f.node_end {
+            depth = top
+            let _ = try { gen_states.pop()? } catch { std.NotFound => AutomatonState.Always }
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        let tout: u64 = frame_trans_out(f, bytes, ti)
+        let next_out: u64 = f.out + tout
+        if next_out < f.out {
+            depth = top
+            let _ = try { gen_states.pop()? } catch { std.NotFound => AutomatonState.Always }
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        inp.push_byte(inp_b)
+        if !(end_at is .Unbounded) && end_at.exceeded_by(inp.view_of()) {
+            gen_states.clear()
+            return (.None, 0u64, 0u64)
+        }
+        if !matched && !can_cont {
+            pop_inp_bytes(mut inp, 1u64)
+            continue
+        }
+        if taddr == EMPTY_ADDRESS {
+            if matched {
+                return (.Some(next_out), depth, 1u64)
+            }
+            pop_inp_bytes(mut inp, 1u64)
+            continue
+        }
+        let .Some(df) = decode_fast(ver, taddr, bytes, next_out, 1u16, 0u64, 0u8) else {
+            pop_inp_bytes(mut inp, 1u64)
+            depth = top
+            let _ = try { gen_states.pop()? } catch { std.NotFound => AutomatonState.Always }
+            pop_inp_bytes(mut inp, f.pop_len.to_u64())
+            continue
+        }
+        let push_child: bool = df.frame.ntrans > 0u16 && can_cont
+        if push_child {
+            depth = push_fast_frame(mut frames, depth, df.frame)
+            gen_states.push(move next_aut)
+        }
+        if df.is_final && matched {
+            let fv: u64 = next_out + df.final_out
+            if fv >= next_out {
+                let pend: u64 = if push_child { 0u64 } else { 1u64 }
+                return (.Some(fv), depth, pend)
+            }
+        }
+        if !push_child {
+            pop_inp_bytes(mut inp, 1u64)
+        }
+    }
+    (.None, 0u64, 0u64)
+}
+
+/// Advance the cursor in place, leaving the matched key in `s.inp` with zero key allocations.
+@overflow(wrap)
+priv fn raw_stream_advance_in_place(mut s: RawStream, fst: RawFst) -> Option<u64> {
+    if s.pop_pending > 0u64 {
+        pop_inp_bytes(mut s.inp, s.pop_pending)
+        s.pop_pending = 0u64
+    }
     if s.initial_output is .Some(init_out) {
         s.initial_output = .None
-        let init_st: AutomatonState = match s.initial_aut {
-            .Some(st) => st.clone(),
-            .None => s.aut.start(),
-        }
-        s.initial_aut = .None
-        if s.end_at.exceeded_by(s.inp.view_of()) {
-            s.stack.clear()
+        if !(s.end_at is .Unbounded) && s.end_at.exceeded_by(s.inp.view_of()) {
+            s.depth = 0u64
+            s.gen_states.clear()
+            s.initial_aut = .None
             return .None
         }
-        if s.aut.is_match(init_st) {
-            return .Some(Entry.new(s.inp.clone(), init_out.value()))
+        if s.mode == .General {
+            let init_st: AutomatonState = match s.initial_aut {
+                .Some(st) => st.clone(),
+                .None => s.aut.start(),
+            }
+            s.initial_aut = .None
+            if s.aut.is_match(init_st) {
+                return .Some(init_out)
+            }
+        } else {
+            s.initial_aut = .None
+            return .Some(init_out)
         }
     }
-    let bytes: [u8] = fst.data.view_of()
-    while !s.stack.is_empty() {
-        let frame: StreamFrame = try { s.stack.pop()? } catch { std.NotFound => return .None }
-        if frame.trans >= frame.node.len() || !s.aut.can_match(frame.aut_state) {
-            if !s.stack.is_empty() {
-                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
-            }
-            continue
-        }
-        let .Some(t) = frame.node.transition_checked(bytes, frame.trans) else {
-            if !s.stack.is_empty() {
-                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
-            }
-            continue
-        }
-        let .Some(next_out) = frame.out.cat_checked(t.out) else {
-            if !s.stack.is_empty() {
-                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
-            }
-            continue
-        }
-        if t.addr != EMPTY_ADDRESS && t.addr >= frame.node.end {
-            if !s.stack.is_empty() {
-                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
-            }
-            continue
-        }
-        let .Some(next_node) = Node.decode_checked(fst.ver, t.addr, bytes) else {
-            if !s.stack.is_empty() {
-                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
-            }
-            continue
-        }
-        let next_aut: AutomatonState = s.aut.accept(frame.aut_state, t.inp)
-        let matched: bool = s.aut.is_match(next_aut)
-        s.inp.push(t.inp)
-        s.stack.push(StreamFrame {
-            node: frame.node,
-            trans: frame.trans + 1u64,
-            out: frame.out,
-            aut_state: frame.aut_state,
-        })
-        s.stack.push(StreamFrame {
-            node: next_node,
-            trans: 0u64,
-            out: next_out,
-            aut_state: move next_aut,
-        })
-        if s.end_at.exceeded_by(s.inp.view_of()) {
-            s.stack.clear()
-            return .None
-        }
-        if next_node.is_final && matched {
-            if next_out.cat_checked(next_node.final_output) is .Some(final_val) {
-                return .Some(Entry.new(s.inp.clone(), final_val.value()))
-            }
-        }
+    if s.depth == 0u64 {
+        return .None
     }
-    .None
+    let stepped: (Option<u64>, u64, u64) = match s.mode {
+        .AlwaysUnbounded => step_always_unbounded(fst, mut s.frames, mut s.inp, s.depth),
+        .AlwaysBounded => step_always_bounded(s.end_at, fst, mut s.frames, mut s.inp, s.depth),
+        .SubseqUnbounded => match s.aut {
+            .Subsequence(pat) => step_subseq_unbounded(
+                pat.view_of(),
+                fst,
+                mut s.frames,
+                mut s.inp,
+                mut s.dead_bound,
+                s.depth,
+            ),
+            _ => (Option.None<u64>, 0u64, 0u64),
+        },
+        .FastLevUnbounded => match s.aut {
+            .Levenshtein(lm) => step_fast_lev_unbounded(
+                lm,
+                fst,
+                mut s.frames,
+                mut s.inp,
+                s.depth,
+            ),
+            _ => (Option.None<u64>, 0u64, 0u64),
+        },
+        .General => step_general(
+            s.aut,
+            s.end_at,
+            fst,
+            mut s.frames,
+            mut s.gen_states,
+            mut s.inp,
+            s.depth,
+        ),
+    }
+    s.depth = stepped.1
+    s.pop_pending = stepped.2
+    stepped.0
+}
+
+/// Advance the cursor to the next matching `(key, value)` entry in lexicographic order.
+@inline
+pub fn RawStream.next(mut s: RawStream, fst: RawFst) -> Option<Entry> {
+    match raw_stream_advance_in_place(mut s, fst) {
+        .Some(v) => .Some(Entry.new(s.inp.view_of().to_vec(), v)),
+        .None => .None,
+    }
 }
 
 /// Drain all remaining entries from this stream into a `Vec<Entry>`.
 pub fn RawStream.collect(move s: RawStream, fst: RawFst) -> Vec<Entry> {
     let out: Vec<Entry> = Vec.new<Entry>()
-    while s.next(fst) is .Some(e) {
-        out.push(move e)
+    while raw_stream_advance_in_place(mut s, fst) is .Some(v) {
+        out.push(Entry.new(s.inp.view_of().to_vec(), v))
     }
     out
 }
@@ -553,8 +2648,8 @@ pub fn RawStream.collect(move s: RawStream, fst: RawFst) -> Vec<Entry> {
 /// Drain all remaining keys into a `Vec<Vec<u8>>`.
 pub fn RawStream.collect_keys(move s: RawStream, fst: RawFst) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
-    while s.next(fst) is .Some(e) {
-        out.push(e.key)
+    while raw_stream_advance_in_place(mut s, fst) is .Some(_) {
+        out.push(s.inp.view_of().to_vec())
     }
     out
 }
@@ -562,8 +2657,8 @@ pub fn RawStream.collect_keys(move s: RawStream, fst: RawFst) -> Vec<Vec<u8>> {
 /// Drain all remaining output values into a `Vec<u64>`.
 pub fn RawStream.collect_values(move s: RawStream, fst: RawFst) -> Vec<u64> {
     let out: Vec<u64> = Vec.new<u64>()
-    while s.next(fst) is .Some(e) {
-        out.push(e.value)
+    while raw_stream_advance_in_place(mut s, fst) is .Some(v) {
+        out.push(v)
     }
     out
 }
@@ -571,11 +2666,11 @@ pub fn RawStream.collect_values(move s: RawStream, fst: RawFst) -> Vec<u64> {
 /// Drain all remaining entries as UTF-8 `StrEntry`s, failing with `Error.InvalidUtf8` on bad UTF-8.
 pub fn RawStream.collect_strs(move s: RawStream, fst: RawFst) -> Vec<StrEntry> fails { Error } {
     let out: Vec<StrEntry> = Vec.new<StrEntry>()
-    while s.next(fst) is .Some(e) {
-        let k: str = try { std.text.from_utf8_slice(e.key.view_of())? } catch {
+    while raw_stream_advance_in_place(mut s, fst) is .Some(v) {
+        let k: str = try { std.text.from_utf8_slice(s.inp.view_of())? } catch {
             std.Malformed => fail .InvalidUtf8
         }
-        out.push(StrEntry.new(move k, e.value))
+        out.push(StrEntry.new(move k, v))
     }
     out
 }
@@ -583,8 +2678,8 @@ pub fn RawStream.collect_strs(move s: RawStream, fst: RawFst) -> Vec<StrEntry> f
 /// Drain all remaining keys as UTF-8 strings.
 pub fn RawStream.collect_str_keys(move s: RawStream, fst: RawFst) -> Vec<str> fails { Error } {
     let out: Vec<str> = Vec.new<str>()
-    while s.next(fst) is .Some(e) {
-        let k: str = try { std.text.from_utf8_slice(e.key.view_of())? } catch {
+    while raw_stream_advance_in_place(mut s, fst) is .Some(_) {
+        let k: str = try { std.text.from_utf8_slice(s.inp.view_of())? } catch {
             std.Malformed => fail .InvalidUtf8
         }
         out.push(move k)
@@ -663,9 +2758,10 @@ pub struct SetStream {
 }
 
 /// Advance this set stream over `set` to the next byte key.
+@inline
 pub fn SetStream.next(mut s: SetStream, set: FstSet) -> Option<Vec<u8>> {
-    match s.inner.next(set.raw) {
-        .Some(e) => .Some(e.key),
+    match raw_stream_advance_in_place(mut s.inner, set.raw) {
+        .Some(_) => .Some(raw_stream_current_key(s.inner).to_vec()),
         .None => .None,
     }
 }
@@ -1085,57 +3181,46 @@ pub fn FstSet.search_keys(s: FstSet, move aut: Automaton) -> Vec<Vec<u8>> {
     st.collect(s)
 }
 
-/// True iff sets `a` and `b` share no common keys (zero-copy lockstep O(|a| + |b|)).
+/// True iff sets `a` and `b` share no common keys (zero-allocation lockstep O(|a| + |b|)).
 pub fn FstSet.is_disjoint(a: FstSet, b: FstSet) -> bool {
-    let sa: SetStream = a.stream()
-    let sb: SetStream = b.stream()
-    let cur_a: Option<Vec<u8>> = sa.next(a)
-    let cur_b: Option<Vec<u8>> = sb.next(b)
-    while true {
-        match (cur_a, cur_b) {
-            (.Some(ka), .Some(kb)) => {
-                let ord: Ordering = std.bytes.cmp(ka.view_of(), kb.view_of())
-                if ord == .Equal {
-                    return false
-                } else if ord == .Less {
-                    cur_a = sa.next(a)
-                    cur_b = .Some(move kb)
-                } else {
-                    cur_a = .Some(move ka)
-                    cur_b = sb.next(b)
-                }
-            }
-            _ => return true,
+    let sa: RawStream = a.raw.stream()
+    let sb: RawStream = b.raw.stream()
+    let has_a: bool = raw_stream_advance_in_place(mut sa, a.raw) is .Some(_)
+    let has_b: bool = raw_stream_advance_in_place(mut sb, b.raw) is .Some(_)
+    while has_a && has_b {
+        let ord: Ordering = std.bytes.cmp(raw_stream_current_key(sa), raw_stream_current_key(sb))
+        if ord == .Equal {
+            return false
+        } else if ord == .Less {
+            has_a = raw_stream_advance_in_place(mut sa, a.raw) is .Some(_)
+        } else {
+            has_b = raw_stream_advance_in_place(mut sb, b.raw) is .Some(_)
         }
     }
     true
 }
 
-/// True iff every key in `a` is also present in `b` (zero-copy lockstep O(|a| + |b|)).
+/// True iff every key in `a` is also present in `b` (zero-allocation lockstep O(|a| + |b|)).
 pub fn FstSet.is_subset(a: FstSet, b: FstSet) -> bool {
     if a.len() > b.len() {
         return false
     }
-    let sa: SetStream = a.stream()
-    let sb: SetStream = b.stream()
-    let cur_a: Option<Vec<u8>> = sa.next(a)
-    let cur_b: Option<Vec<u8>> = sb.next(b)
-    while true {
-        match (cur_a, cur_b) {
-            (.None, _) => return true,
-            (.Some(_), .None) => return false,
-            (.Some(ka), .Some(kb)) => {
-                let ord: Ordering = std.bytes.cmp(ka.view_of(), kb.view_of())
-                if ord == .Equal {
-                    cur_a = sa.next(a)
-                    cur_b = sb.next(b)
-                } else if ord == .Less {
-                    return false
-                } else {
-                    cur_a = .Some(move ka)
-                    cur_b = sb.next(b)
-                }
-            }
+    let sa: RawStream = a.raw.stream()
+    let sb: RawStream = b.raw.stream()
+    let has_a: bool = raw_stream_advance_in_place(mut sa, a.raw) is .Some(_)
+    let has_b: bool = raw_stream_advance_in_place(mut sb, b.raw) is .Some(_)
+    while has_a {
+        if !has_b {
+            return false
+        }
+        let ord: Ordering = std.bytes.cmp(raw_stream_current_key(sa), raw_stream_current_key(sb))
+        if ord == .Equal {
+            has_a = raw_stream_advance_in_place(mut sa, a.raw) is .Some(_)
+            has_b = raw_stream_advance_in_place(mut sb, b.raw) is .Some(_)
+        } else if ord == .Less {
+            return false
+        } else {
+            has_b = raw_stream_advance_in_place(mut sb, b.raw) is .Some(_)
         }
     }
     true

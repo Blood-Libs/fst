@@ -1,5 +1,9 @@
 # fst
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/fst@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 A pure-Blood (`v0.0.26`) implementation of **Finite State Transducers** (`FstMap`, `FstSet`,
 `RawFst`) — compact, lexicographically ordered, prefix- and suffix-compressed deterministic
 minimal automata over `[u8]` with incremental construction, zero-copy querying, range and
@@ -186,6 +190,27 @@ blood test --engine vm
 blood test --engine native
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `BurntSushi/fst` 0.4.7 using identical fixtures, identical FNV-1a 64-bit output checksums (`763457661514701460`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Build two in-memory FST maps (5,000 + 1,500 sorted keys), run 2,000 point lookups, 20 range queries, 20 subsequence queries, 15 Levenshtein distance-1/2 DFA queries, plus streaming multi-FST `union` and `intersection`.
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 17.009 ms/call | 8.303 ms/call | Rust 2.05× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2404 KiB | 7792 KiB | -69% |
+| **Native ELF binary** (stripped release) | 236.3 KiB | 394.0 KiB | -40% |
+| **Release build time** (cold) | 1.9s | 4.2s | 2.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 25.360 ms/call | 11.015 ms/call | Rust 2.30× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 109.2 KiB / **55.0 KiB** | 117.9 KiB / 56.5 KiB | -3% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 77.7 KiB / **50.4 KiB** | 92.5 KiB / 52.4 KiB | -4% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0` (1.07s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Against Andrew Gallant's hand-tuned `BurntSushi/fst`, Blood's initial `v0.1.0` release trails **2.05× natively** and **2.30× in WASM32**, while using **69% less Peak RSS** (`2.4 MB` vs `7.8 MB`, 3.2× less RAM!), a **40% smaller ELF**, and a smaller `Oz` gzipped WASM (`50.4 KiB` vs `52.4 KiB`, `0` host imports).
+<!-- blood-libs:benchmarks:end -->
 
 ## License and Credits
 

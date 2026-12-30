@@ -1,0 +1,655 @@
+/// Binary node compilation, trap-free zero-copy node decoding, and structural DAG verification.
+namespace fst
+
+/// Mutable uncompiled FST state held by the incremental builder and deduplication registry.
+@derive(Eq)
+pub struct BuilderNode {
+    pub is_final: bool,
+    pub final_output: Output,
+    pub trans: Vec<Transition>,
+}
+
+/// Create an empty non-final `BuilderNode`.
+pub fn BuilderNode.new() -> BuilderNode {
+    BuilderNode {
+        is_final: false,
+        final_output: Output.zero(),
+        trans: Vec.new<Transition>(),
+    }
+}
+
+/// Create an empty `BuilderNode` with explicit `is_final` flag.
+pub fn BuilderNode.with_final(is_final: bool) -> BuilderNode {
+    BuilderNode {
+        is_final,
+        final_output: Output.zero(),
+        trans: Vec.new<Transition>(),
+    }
+}
+
+/// True iff this node is the canonical empty final state (`EMPTY_ADDRESS`).
+@inline
+pub fn BuilderNode.is_canonical_empty_final(n: BuilderNode) -> bool {
+    n.is_final && n.trans.is_empty() && n.final_output.is_zero()
+}
+
+/// Compile `node` in BurntSushi/fst v3 compact format into `out`.
+/// `last_addr` is the address of the immediately preceding compiled node;
+/// `start_addr` is `out.len()` before writing this node.
+pub fn BuilderNode.compile_to(
+    node: BuilderNode,
+    mut out: std.bytes.Bytes,
+    last_addr: u64,
+    start_addr: u64,
+) requires node.trans.len() <= 256 {
+    if node.is_canonical_empty_final() {
+        return
+    }
+    if node.trans.len() != 1u64 || node.is_final {
+        compile_any_trans(node, mut out, start_addr)
+    } else {
+        let t: Transition = node.trans[0u64]
+        if t.addr == last_addr && t.out.is_zero() {
+            compile_one_trans_next(mut out, t.inp)
+        } else {
+            compile_one_trans(mut out, start_addr, t)
+        }
+    }
+}
+
+/// Compile a `OneTransNext` state (`0b11_xxxxxx`): 1 byte for common inputs, 2 bytes otherwise.
+priv fn compile_one_trans_next(mut out: std.bytes.Bytes, inp: u8) {
+    let cidx: u8 = common_idx(inp, 0x3fu8)
+    let state: u8 = 0xc0u8 | cidx
+    if cidx == 0u8 {
+        out.push_byte(inp)
+    }
+    out.push_byte(state)
+}
+
+/// Compile a `OneTrans` state (`0b10_xxxxxx`).
+priv fn compile_one_trans(mut out: std.bytes.Bytes, start_addr: u64, trans: Transition) {
+    let oval: u64 = trans.out.value()
+    let osize: u8 = if oval == 0u64 { 0u8 } else { pack_uint(mut out, oval) }
+    let tsize: u8 = pack_delta(mut out, start_addr, trans.addr)
+    out.push_byte(encode_pack_sizes(tsize, osize))
+    let cidx: u8 = common_idx(trans.inp, 0x3fu8)
+    let state: u8 = 0x80u8 | cidx
+    if cidx == 0u8 {
+        out.push_byte(trans.inp)
+    }
+    out.push_byte(state)
+}
+
+/// Compile an `AnyTrans` state (`0b0f_xxxxxx`), emitting a 256-byte jump index when `ntrans > 32`.
+priv fn compile_any_trans(
+    node: BuilderNode,
+    mut out: std.bytes.Bytes,
+    start_addr: u64,
+) requires node.trans.len() <= 256 {
+    let ntrans: u64 = node.trans.len()
+    let tsize: u8 = 0u8
+    let osize: u8 = pack_size(node.final_output.value())
+    let any_outs: bool = !node.final_output.is_zero()
+
+    for i in 0u64..ntrans {
+        let t: Transition = node.trans[i]
+        let dt: u8 = pack_delta_size(start_addr, t.addr)
+        if dt > tsize { tsize = dt }
+        let do_sz: u8 = pack_size(t.out.value())
+        if do_sz > osize { osize = do_sz }
+        if !t.out.is_zero() { any_outs = true }
+    }
+
+    let final_osize: u8 = if any_outs { osize } else { 0u8 }
+    let pack_byte: u8 = encode_pack_sizes(tsize, final_osize)
+
+    let state: u8 = if node.is_final { 0x40u8 } else { 0x00u8 }
+    let inline_ntrans: bool = ntrans >= 1u64 && ntrans <= 63u64
+    if inline_ntrans {
+        state = state | ntrans.to_u8()
+    }
+
+    // 1. Outputs (final output first, then transition outputs in reverse order).
+    if any_outs {
+        if node.is_final {
+            pack_uint_in(mut out, node.final_output.value(), final_osize)
+        }
+        let rev: u64 = ntrans
+        while rev > 0u64 {
+            rev -= 1u64
+            pack_uint_in(mut out, node.trans[rev].out.value(), final_osize)
+        }
+    }
+
+    // 2. Delta-encoded transition addresses in reverse order.
+    let rev_a: u64 = ntrans
+    while rev_a > 0u64 {
+        rev_a -= 1u64
+        pack_delta_in(mut out, start_addr, node.trans[rev_a].addr, tsize)
+    }
+
+    // 3. Input bytes in reverse order.
+    let rev_i: u64 = ntrans
+    while rev_i > 0u64 {
+        rev_i -= 1u64
+        out.push_byte(node.trans[rev_i].inp)
+    }
+
+    // 4. Optional 256-byte direct transition index when ntrans > 32.
+    if ntrans > TRANS_INDEX_THRESHOLD {
+        let idx_table: [u8; 256] = [255u8; 256]
+        for i in 0u64..ntrans {
+            idx_table[node.trans[i].inp.to_u64()] = i.to_u8()
+        }
+        for b in 0u64..256u64 {
+            out.push_byte(idx_table[b])
+        }
+    }
+
+    // 5. PackSizes byte.
+    out.push_byte(pack_byte)
+
+    // 6. Optional separate transition count byte (when ntrans == 0 or >= 64; 1 encodes 256).
+    if !inline_ntrans {
+        if ntrans == 256u64 {
+            out.push_byte(1u8)
+        } else {
+            out.push_byte(ntrans.to_u8())
+        }
+    }
+
+    // 7. State descriptor byte (at node's start address).
+    out.push_byte(state)
+}
+
+/// Discriminant for the four encoded node layouts in the FST binary format.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    EmptyFinal,
+    OneTransNext,
+    OneTrans,
+    AnyTrans,
+}
+
+/// Lightweight zero-copy descriptor of a single decoded FST node (~40 bytes, `Copy`).
+/// Holds only compact metadata; transition bytes are read on demand from the FST buffer.
+@derive(Copy, Eq, Show)
+pub struct Node {
+    pub start: u64,
+    pub end: u64,
+    pub final_output: Output,
+    pub ntrans: u16,
+    pub kind: NodeKind,
+    priv version: u8,
+    pub is_final: bool,
+    priv tsize: u8,
+    priv osize: u8,
+    priv ntrans_len: u8,
+    priv input_len: u8,
+    priv has_common: bool,
+    priv common_byte: u8,
+}
+
+/// Number of outgoing transitions from this node (`0..=256`).
+@inline
+pub fn Node.len(n: Node) -> u64 {
+    n.ntrans.to_u64()
+}
+
+/// True iff this node has zero outgoing transitions.
+@inline
+pub fn Node.is_empty(n: Node) -> bool {
+    n.ntrans == 0u16
+}
+
+/// Format version stored in this node descriptor (`1..=3`).
+@inline
+pub fn Node.version(n: Node) -> u64 {
+    n.version.to_u64()
+}
+
+/// Byte address of this node in the FST buffer.
+@inline
+pub fn Node.addr(n: Node) -> u64 {
+    n.start
+}
+
+/// Short tag identifying the compact encoding variant (`"EF"`, `"OTN"`, `"OT"`, `"AT"`).
+pub fn Node.state_tag(n: Node) -> str {
+    match n.kind {
+        .EmptyFinal => "EF",
+        .OneTransNext => "OTN",
+        .OneTrans => "OT",
+        .AnyTrans => "AT",
+    }
+}
+
+/// Number of serialized bytes occupied by this node (`0` for `EmptyFinal`).
+@inline
+pub fn Node.byte_len(n: Node) -> u64 {
+    match n.kind {
+        .EmptyFinal => 0u64,
+        _ => (n.start - n.end) + 1u64,
+    }
+}
+
+/// Decode a `Node` at `addr` from `data`, validating every byte offset and pack size.
+/// Never traps on arbitrary or corrupted `data`.
+pub fn Node.decode_checked(version: u64, addr: u64, data: [u8]) -> Option<Node> {
+    if version == 0u64 || version > VERSION {
+        return .None
+    }
+    let ver8: u8 = version.to_u8()
+    if addr == EMPTY_ADDRESS {
+        return .Some(Node {
+            start: EMPTY_ADDRESS,
+            end: EMPTY_ADDRESS,
+            final_output: Output.zero(),
+            ntrans: 0u16,
+            kind: .EmptyFinal,
+            version: ver8,
+            is_final: true,
+            tsize: 0u8,
+            osize: 0u8,
+            ntrans_len: 0u8,
+            input_len: 0u8,
+            has_common: false,
+            common_byte: 0u8,
+        })
+    }
+    if addr < HEADER_SIZE || addr >= data.len() {
+        return .None
+    }
+    let state: u8 = data[addr]
+    let tag: u8 = (state & 0xc0u8) >> 6
+    if tag == 3u8 {
+        // StateOneTransNext: [optional inp] [state]
+        let cb: Option<u8> = common_input(state & 0x3fu8)
+        let has_cb: bool = cb.is_some()
+        let cb_val: u8 = cb ?? 0u8
+        let inp_len: u64 = if has_cb { 0u64 } else { 1u64 }
+        if addr < HEADER_SIZE + inp_len {
+            return .None
+        }
+        let end_addr: u64 = addr - inp_len
+        // Next transition points to `end_addr - 1`, which must be >= HEADER_SIZE.
+        if end_addr <= HEADER_SIZE {
+            return .None
+        }
+        return .Some(Node {
+            start: addr,
+            end: end_addr,
+            final_output: Output.zero(),
+            ntrans: 1u16,
+            kind: .OneTransNext,
+            version: ver8,
+            is_final: false,
+            tsize: 0u8,
+            osize: 0u8,
+            ntrans_len: 0u8,
+            input_len: inp_len.to_u8(),
+            has_common: has_cb,
+            common_byte: cb_val,
+        })
+    }
+    if tag == 2u8 {
+        // StateOneTrans: [opt out] [delta] [pack_sizes] [opt inp] [state]
+        let cb: Option<u8> = common_input(state & 0x3fu8)
+        let has_cb: bool = cb.is_some()
+        let cb_val: u8 = cb ?? 0u8
+        let inp_len: u64 = if has_cb { 0u64 } else { 1u64 }
+        let hdr_before: u64 = inp_len + 1u64
+        if addr < HEADER_SIZE + hdr_before {
+            return .None
+        }
+        let pack_pos: u64 = addr - inp_len - 1u64
+        let pb: u8 = data[pack_pos]
+        let tsize: u64 = decode_tsize(pb)
+        let osize: u64 = decode_osize(pb)
+        if tsize < 1u64 || tsize > 8u64 || osize > 8u64 {
+            return .None
+        }
+        let total_before: u64 = hdr_before + tsize + osize
+        if addr < HEADER_SIZE + total_before {
+            return .None
+        }
+        let end_addr: u64 = addr - total_before
+        return .Some(Node {
+            start: addr,
+            end: end_addr,
+            final_output: Output.zero(),
+            ntrans: 1u16,
+            kind: .OneTrans,
+            version: ver8,
+            is_final: false,
+            tsize: tsize.to_u8(),
+            osize: osize.to_u8(),
+            ntrans_len: 0u8,
+            input_len: inp_len.to_u8(),
+            has_common: has_cb,
+            common_byte: cb_val,
+        })
+    }
+    // StateAnyTrans: [opt final_out] [opt outs] [deltas] [inps] [opt 256-idx] [pack] [opt ntrans] [state]
+    let is_final: bool = (state & 0x40u8) != 0u8
+    let inline_n: u8 = state & 0x3fu8
+    let ntrans_len: u64 = if inline_n == 0u8 { 1u64 } else { 0u64 }
+    let hdr_before: u64 = ntrans_len + 1u64
+    if addr < HEADER_SIZE + hdr_before {
+        return .None
+    }
+    let ntrans: u64 = if inline_n != 0u8 {
+        inline_n.to_u64()
+    } else {
+        let raw_n: u64 = data[addr - 1u64].to_u64()
+        if raw_n == 1u64 { 256u64 } else { raw_n }
+    }
+    let pack_pos: u64 = addr - ntrans_len - 1u64
+    let pb: u8 = data[pack_pos]
+    let tsize: u64 = decode_tsize(pb)
+    let osize: u64 = decode_osize(pb)
+    if tsize > 8u64 || osize > 8u64 {
+        return .None
+    }
+    if ntrans > 0u64 && tsize == 0u64 {
+        return .None
+    }
+    if ntrans == 0u64 && tsize != 0u64 {
+        return .None
+    }
+    let idx_size: u64 = if version >= 2u64 && ntrans > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+    let trans_bytes: u64 = ntrans + (ntrans * tsize) + idx_size
+    let out_bytes: u64 = ntrans * osize
+    let final_out_bytes: u64 = if is_final { osize } else { 0u64 }
+    let total_before: u64 = hdr_before + trans_bytes + out_bytes + final_out_bytes
+    if addr < HEADER_SIZE + total_before {
+        return .None
+    }
+    let end_addr: u64 = addr - total_before
+    let final_out: Output = if is_final && osize > 0u64 {
+        let .Some(fv) = unpack_uint_checked(data, end_addr, osize) else { return .None }
+        Output.new(fv)
+    } else {
+        Output.zero()
+    }
+    .Some(Node {
+        start: addr,
+        end: end_addr,
+        final_output: final_out,
+        ntrans: ntrans.to_u16(),
+        kind: .AnyTrans,
+        version: ver8,
+        is_final,
+        tsize: tsize.to_u8(),
+        osize: osize.to_u8(),
+        ntrans_len: ntrans_len.to_u8(),
+        input_len: 0u8,
+        has_common: false,
+        common_byte: 0u8,
+    })
+}
+
+/// Read the input byte of transition `i` (`0 <= i < n.len()`), returning `.None` if invalid.
+@inline
+pub fn Node.input_checked(n: Node, data: [u8], i: u64) -> Option<u8> {
+    let nt: u64 = n.ntrans.to_u64()
+    if i >= nt {
+        return .None
+    }
+    match n.kind {
+        .EmptyFinal => .None,
+        .OneTransNext => if n.has_common {
+            .Some(n.common_byte)
+        } else if n.start > 0u64 && n.start - 1u64 < data.len() {
+            .Some(data[n.start - 1u64])
+        } else {
+            .None
+        },
+        .OneTrans => if n.has_common {
+            .Some(n.common_byte)
+        } else if n.start > 0u64 && n.start - 1u64 < data.len() {
+            .Some(data[n.start - 1u64])
+        } else {
+            .None
+        },
+        .AnyTrans => {
+            let idx_size: u64 = if n.version >= 2u8 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+            let offset: u64 = n.ntrans_len.to_u64() + 1u64 + idx_size + i + 1u64
+            if offset > n.start {
+                return .None
+            }
+            let at: u64 = n.start - offset
+            if at >= data.len() { .None } else { .Some(data[at]) }
+        },
+    }
+}
+
+/// Read the target compiled address of transition `i`, returning `.None` if corrupt/out-of-bounds.
+@inline
+pub fn Node.transition_addr_checked(n: Node, data: [u8], i: u64) -> Option<u64> {
+    let nt: u64 = n.ntrans.to_u64()
+    if i >= nt {
+        return .None
+    }
+    let ts: u64 = n.tsize.to_u64()
+    match n.kind {
+        .EmptyFinal => .None,
+        .OneTransNext => {
+            if n.end <= HEADER_SIZE {
+                .None
+            } else {
+                .Some(n.end - 1u64)
+            }
+        },
+        .OneTrans => {
+            let offset: u64 = n.input_len.to_u64() + 1u64 + ts
+            if offset > n.start {
+                return .None
+            }
+            unpack_delta_checked(data, n.start - offset, ts, n.end)
+        },
+        .AnyTrans => {
+            let idx_size: u64 = if n.version >= 2u8 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+            let offset: u64 = n.ntrans_len.to_u64() + 1u64 + idx_size + nt + (i * ts) + ts
+            if offset > n.start {
+                return .None
+            }
+            unpack_delta_checked(data, n.start - offset, ts, n.end)
+        },
+    }
+}
+
+/// Read the output value of transition `i`, returning `.None` if corrupt/out-of-bounds.
+@inline
+pub fn Node.transition_output_checked(n: Node, data: [u8], i: u64) -> Option<Output> {
+    let nt: u64 = n.ntrans.to_u64()
+    if i >= nt {
+        return .None
+    }
+    let ts: u64 = n.tsize.to_u64()
+    let os: u64 = n.osize.to_u64()
+    match n.kind {
+        .EmptyFinal => .None,
+        .OneTransNext => .Some(Output.zero()),
+        .OneTrans => {
+            if os == 0u64 {
+                return .Some(Output.zero())
+            }
+            let offset: u64 = n.input_len.to_u64() + 1u64 + ts + os
+            if offset > n.start {
+                return .None
+            }
+            let .Some(v) = unpack_uint_checked(data, n.start - offset, os) else { return .None }
+            .Some(Output.new(v))
+        },
+        .AnyTrans => {
+            if os == 0u64 {
+                return .Some(Output.zero())
+            }
+            let idx_size: u64 = if n.version >= 2u8 && nt > TRANS_INDEX_THRESHOLD { 256u64 } else { 0u64 }
+            let total_trans: u64 = nt + (nt * ts) + idx_size
+            let offset: u64 = n.ntrans_len.to_u64() + 1u64 + total_trans + (i * os) + os
+            if offset > n.start {
+                return .None
+            }
+            let .Some(v) = unpack_uint_checked(data, n.start - offset, os) else { return .None }
+            .Some(Output.new(v))
+        },
+    }
+}
+
+/// Read the full `Transition` at index `i`, returning `.None` if corrupt/out-of-bounds.
+@inline
+pub fn Node.transition_checked(n: Node, data: [u8], i: u64) -> Option<Transition> {
+    let .Some(inp) = n.input_checked(data, i) else { return .None }
+    let .Some(out) = n.transition_output_checked(data, i) else { return .None }
+    let .Some(addr) = n.transition_addr_checked(data, i) else { return .None }
+    .Some(Transition { inp, out, addr })
+}
+
+/// Find the transition index matching input byte `b`, or `.None` if no such edge exists.
+/// Uses O(1) direct jump table when `ntrans > 32` (`version >= 2`).
+@inline
+pub fn Node.find_input(n: Node, data: [u8], b: u8) -> Option<u64> {
+    let nt: u64 = n.ntrans.to_u64()
+    match n.kind {
+        .EmptyFinal => .None,
+        .OneTransNext => {
+            let .Some(inp) = n.input_checked(data, 0u64) else { return .None }
+            if inp == b { .Some(0u64) } else { .None }
+        },
+        .OneTrans => {
+            let .Some(inp) = n.input_checked(data, 0u64) else { return .None }
+            if inp == b { .Some(0u64) } else { .None }
+        },
+        .AnyTrans => {
+            if nt == 0u64 {
+                return .None
+            }
+            if n.version >= 2u8 && nt > TRANS_INDEX_THRESHOLD {
+                let offset: u64 = n.ntrans_len.to_u64() + 1u64 + 256u64
+                if offset > n.start {
+                    return .None
+                }
+                let idx_start: u64 = n.start - offset
+                let pos: u64 = idx_start + b.to_u64()
+                if pos >= data.len() {
+                    return .None
+                }
+                let slot: u64 = data[pos].to_u64()
+                if slot >= nt {
+                    return .None
+                }
+                // Guard against corrupt index tables when reading unverified bytes.
+                let .Some(actual) = n.input_checked(data, slot) else { return .None }
+                if actual == b { .Some(slot) } else { .None }
+            } else {
+                let offset: u64 = n.ntrans_len.to_u64() + 1u64 + nt
+                if offset > n.start {
+                    return .None
+                }
+                let start: u64 = n.start - offset
+                if start + nt > data.len() {
+                    return .None
+                }
+                let j: u64 = 0u64
+                while j < nt {
+                    if data[start + j] == b {
+                        return .Some(nt - 1u64 - j)
+                    }
+                    j += 1u64
+                }
+                .None
+            }
+        },
+    }
+}
+
+/// Find the smallest transition index whose input byte is strictly greater than `b`
+/// (or `n.len()` if no such transition exists).
+pub fn Node.first_input_gt(n: Node, data: [u8], b: u8) -> u64 {
+    let nt: u64 = n.ntrans.to_u64()
+    let i: u64 = 0u64
+    while i < nt {
+        if n.input_checked(data, i) is .Some(inp) {
+            if inp > b {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    nt
+}
+
+/// Validate all reachable nodes, transition bounds, strictly decreasing DAG addresses,
+/// strictly sorted edge labels, and 256-byte jump tables (when present).
+priv fn validate_fst_graph(version: u64, root_addr: u64, data: [u8], body_end: u64) fails { Error } {
+    if root_addr == EMPTY_ADDRESS {
+        return
+    }
+    if root_addr < HEADER_SIZE || root_addr >= body_end {
+        fail .CorruptData { addr: root_addr }
+    }
+    // Bitset tracking already-validated node addresses in `[0..body_end)`.
+    let bit_bytes: u64 = (body_end + 7u64) / 8u64
+    let visited: Vec<u8> = Vec.filled(bit_bytes, 0u8)
+    let work: Vec<u64> = Vec.with_capacity(64u64)
+    work.push(root_addr)
+    visited[root_addr / 8u64] = visited[root_addr / 8u64] | (1u8 << (root_addr % 8u64).to_u8())
+
+    while !work.is_empty() {
+        let addr: u64 = try { work.pop()? } catch { std.NotFound => break }
+        let .Some(node) = Node.decode_checked(version, addr, data) else {
+            fail .CorruptData { addr }
+        }
+        let nt: u64 = node.len()
+        let has_prev: bool = false
+        let prev_inp: u8 = 0u8
+        let i: u64 = 0u64
+        while i < nt {
+            let .Some(t) = node.transition_checked(data, i) else {
+                fail .CorruptData { addr }
+            }
+            if has_prev && t.inp <= prev_inp {
+                fail .CorruptData { addr }
+            }
+            prev_inp = t.inp
+            has_prev = true
+
+            if t.addr != EMPTY_ADDRESS {
+                if t.addr < HEADER_SIZE || t.addr >= node.end {
+                    fail .CorruptData { addr }
+                }
+                let byte_i: u64 = t.addr / 8u64
+                let mask: u8 = 1u8 << (t.addr % 8u64).to_u8()
+                if (visited[byte_i] & mask) == 0u8 {
+                    visited[byte_i] = visited[byte_i] | mask
+                    work.push(t.addr)
+                }
+            }
+            i += 1u64
+        }
+        // Verify jump table consistency when `ntrans > 32` and `version >= 2`.
+        if node.kind == .AnyTrans && version >= 2u64 && nt > TRANS_INDEX_THRESHOLD {
+            let idx_offset: u64 = node.ntrans_len.to_u64() + 1u64 + 256u64
+            let idx_start: u64 = node.start - idx_offset
+            let present_count: u64 = 0u64
+            for b in 0u64..256u64 {
+                let slot: u64 = data[idx_start + b].to_u64()
+                if slot < nt {
+                    let .Some(inp) = node.input_checked(data, slot) else {
+                        fail .CorruptData { addr }
+                    }
+                    if inp.to_u64() != b {
+                        fail .CorruptData { addr }
+                    }
+                    present_count += 1u64
+                }
+            }
+            if present_count != nt {
+                fail .CorruptData { addr }
+            }
+        }
+    }
+}

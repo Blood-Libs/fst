@@ -1,0 +1,12 @@
+/// `fst`: pure-Blood Finite State Transducers (`FstMap`, `FstSet`, `RawFst`) — ordered,
+/// suffix- and prefix-compressed deterministic minimal automata over `[u8]` with incremental
+/// construction, zero-copy querying, prefix/range streaming, Levenshtein/Subsequence/boolean
+/// search automata, and multi-FST streaming set operations.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "fst"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

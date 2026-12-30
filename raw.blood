@@ -1,0 +1,1147 @@
+/// Zero-copy FST readers (`RawFst`, `FstMap`, `FstSet`), ordered DFS streams (`Stream`,
+/// `RangeStream`, `SetStream`, `RawStream`), range query builder, and O(|p| + k) prefix search.
+namespace fst
+
+/// A read-only compiled finite state transducer backed by a compact byte buffer.
+pub struct RawFst {
+    priv data: Vec<u8>,
+    priv ver: u64,
+    priv root_pos: u64,
+    priv ty: u64,
+    priv count: u64,
+    priv checksum: Option<u32>,
+}
+
+/// Internal constructor used by `RawBuilder.into_fst` once the buffer is freshly built.
+priv fn raw_fst_from_parts(
+    move data: Vec<u8>,
+    ver: u64,
+    root_pos: u64,
+    ty: u64,
+    count: u64,
+    checksum: Option<u32>,
+) -> RawFst {
+    RawFst { data, ver, root_pos, ty, count, checksum }
+}
+
+/// Construct an empty `RawFst` containing zero keys.
+pub fn RawFst.empty() -> RawFst {
+    RawBuilder.new().into_fst()
+}
+
+/// Parse and validate header/footer metadata of `data`, returning
+/// `(version, fst_type, len, root_addr, checksum, body_end)`.
+priv fn parse_header_footer(data: [u8]) -> (u64, u64, u64, u64, Option<u32>, u64) fails { Error } {
+    let sz: u64 = data.len()
+    if sz < 32u64 {
+        fail .Format { size: sz }
+    }
+    let .Some(version) = read_u64_le_checked(data, 0u64) else {
+        fail .Format { size: sz }
+    }
+    if version == 0u64 || version > VERSION {
+        fail .Version { expected: VERSION, got: version }
+    }
+    let min_total: u64 = if version <= 2u64 { 32u64 } else { 36u64 }
+    if sz < min_total {
+        fail .Format { size: sz }
+    }
+    let .Some(fst_type) = read_u64_le_checked(data, 8u64) else {
+        fail .Format { size: sz }
+    }
+    let end: u64 = if version <= 2u64 { sz } else { sz - 4u64 }
+    let checksum: Option<u32> = if version <= 2u64 {
+        .None
+    } else {
+        let .Some(cs) = read_u32_le_checked(data, sz - 4u64) else {
+            fail .Format { size: sz }
+        }
+        .Some(cs)
+    }
+    let .Some(root_addr) = read_u64_le_checked(data, end - 8u64) else {
+        fail .Format { size: sz }
+    }
+    let .Some(count) = read_u64_le_checked(data, end - 16u64) else {
+        fail .Format { size: sz }
+    }
+    let addr_offset: u64 = if version <= 2u64 { 17u64 } else { 21u64 }
+    if root_addr == EMPTY_ADDRESS {
+        if sz != min_total {
+            fail .Format { size: sz }
+        }
+    } else {
+        if root_addr < HEADER_SIZE || sz < addr_offset || root_addr != sz - addr_offset {
+            fail .Format { size: sz }
+        }
+    }
+    let body_end: u64 = end - 16u64
+    (version, fst_type, count, root_addr, checksum, body_end)
+}
+
+/// Open a `RawFst` from serialized bytes with full validation:
+/// header, version, footer, root address, CRC32C checksum (v3), and full reachable DAG structure.
+/// Immune to corrupted or truncated inputs — never traps on arbitrary byte sequences.
+pub fn RawFst.from_bytes(move data: Vec<u8>) -> RawFst fails { Error } {
+    let meta: (u64, u64, u64, u64, Option<u32>, u64) = parse_header_footer(data.view_of())?
+    let version: u64 = meta.0
+    let fst_type: u64 = meta.1
+    let count: u64 = meta.2
+    let root_addr: u64 = meta.3
+    let checksum: Option<u32> = meta.4
+    let body_end: u64 = meta.5
+    if checksum is .Some(expected) {
+        let payload: [u8] = data.view_of()[0u64..(data.len() - 4u64)]
+        let got: u32 = compute_masked_checksum(payload)
+        if got != expected {
+            fail .ChecksumMismatch { expected, got }
+        }
+    }
+    validate_fst_graph(version, root_addr, data.view_of(), body_end)?
+    RawFst {
+        data,
+        ver: version,
+        root_pos: root_addr,
+        ty: fst_type,
+        count,
+        checksum,
+    }
+}
+
+/// Open a `RawFst` checking only header/footer/root layout (skipping CRC32C and full-graph walk).
+/// Call `verify()` to check integrity explicitly; all read/stream operations remain trap-free.
+pub fn RawFst.from_bytes_unverified(move data: Vec<u8>) -> RawFst fails { Error } {
+    let meta: (u64, u64, u64, u64, Option<u32>, u64) = parse_header_footer(data.view_of())?
+    RawFst {
+        data,
+        ver: meta.0,
+        root_pos: meta.3,
+        ty: meta.1,
+        count: meta.2,
+        checksum: meta.4,
+    }
+}
+
+/// Verify the embedded masked CRC32C checksum (version 3+).
+pub fn RawFst.verify(f: RawFst) fails { Error } {
+    let .Some(expected) = f.checksum else {
+        fail .ChecksumMissing
+    }
+    if f.data.len() < 4u64 {
+        fail .Format { size: f.data.len() }
+    }
+    let payload: [u8] = f.data.view_of()[0u64..(f.data.len() - 4u64)]
+    let got: u32 = compute_masked_checksum(payload)
+    if got != expected {
+        fail .ChecksumMismatch { expected, got }
+    }
+}
+
+/// Decode the root `Node` of this FST.
+@inline
+pub fn RawFst.root(f: RawFst) -> Option<Node> {
+    Node.decode_checked(f.ver, f.root_pos, f.data.view_of())
+}
+
+/// Decode the `Node` at compiled byte address `addr`.
+@inline
+pub fn RawFst.node(f: RawFst, addr: u64) -> Option<Node> {
+    Node.decode_checked(f.ver, addr, f.data.view_of())
+}
+
+/// Number of keys recorded in this FST.
+@inline
+pub fn RawFst.len(f: RawFst) -> u64 {
+    f.count
+}
+
+/// True iff this FST holds zero keys.
+@inline
+pub fn RawFst.is_empty(f: RawFst) -> bool {
+    f.count == 0u64
+}
+
+/// Serialized size in bytes.
+@inline
+pub fn RawFst.size(f: RawFst) -> u64 {
+    f.data.len()
+}
+
+/// Binary format version (`1..=3`).
+@inline
+pub fn RawFst.version(f: RawFst) -> u64 {
+    f.ver
+}
+
+/// User-defined FST type tag from the header.
+@inline
+pub fn RawFst.fst_type(f: RawFst) -> u64 {
+    f.ty
+}
+
+/// Compiled address of the root node.
+@inline
+pub fn RawFst.root_addr(f: RawFst) -> u64 {
+    f.root_pos
+}
+
+/// Zero-copy byte slice view of the underlying FST buffer.
+@inline
+pub fn RawFst.as_bytes(f: RawFst) -> [u8] from { f } {
+    f.data.view_of()
+}
+
+/// Return a cloned `Vec<u8>` copy of the underlying bytes.
+pub fn RawFst.to_vec(f: RawFst) -> Vec<u8> {
+    f.data.clone()
+}
+
+/// Consume this `RawFst` and return its underlying `Vec<u8>`.
+pub fn RawFst.into_bytes(move f: RawFst) -> Vec<u8> {
+    f.data
+}
+
+/// Look up `key` in O(|key|), summing outputs along the path. Never traps even on unverified bytes.
+pub fn RawFst.get(f: RawFst, key: [u8]) -> Option<Output> {
+    let bytes: [u8] = f.data.view_of()
+    let .Some(cur) = Node.decode_checked(f.ver, f.root_pos, bytes) else { return .None }
+    let out: Output = Output.zero()
+    let i: u64 = 0u64
+    while i < key.len() {
+        let .Some(ti) = cur.find_input(bytes, key[i]) else { return .None }
+        let .Some(t) = cur.transition_checked(bytes, ti) else { return .None }
+        let .Some(next_out) = out.cat_checked(t.out) else { return .None }
+        out = next_out
+        if t.addr != EMPTY_ADDRESS && t.addr >= cur.end {
+            return .None
+        }
+        let .Some(next_node) = Node.decode_checked(f.ver, t.addr, bytes) else { return .None }
+        cur = next_node
+        i += 1u64
+    }
+    if !cur.is_final {
+        return .None
+    }
+    out.cat_checked(cur.final_output)
+}
+
+/// Look up UTF-8 string `key`.
+pub fn RawFst.get_str(f: RawFst, key: str) -> Option<Output> {
+    let bs: [u8] = key
+    f.get(bs)
+}
+
+/// Membership test for `key` in O(|key|).
+pub fn RawFst.contains_key(f: RawFst, key: [u8]) -> bool {
+    let bytes: [u8] = f.data.view_of()
+    let .Some(cur) = Node.decode_checked(f.ver, f.root_pos, bytes) else { return false }
+    let i: u64 = 0u64
+    while i < key.len() {
+        let .Some(ti) = cur.find_input(bytes, key[i]) else { return false }
+        let .Some(next_addr) = cur.transition_addr_checked(bytes, ti) else { return false }
+        if next_addr != EMPTY_ADDRESS && next_addr >= cur.end {
+            return false
+        }
+        let .Some(next_node) = Node.decode_checked(f.ver, next_addr, bytes) else { return false }
+        cur = next_node
+        i += 1u64
+    }
+    cur.is_final
+}
+
+/// Reverse lookup: find the key mapped to `value` when values are monotonically increasing in key order.
+pub fn RawFst.get_key(f: RawFst, value: u64) -> Option<Vec<u8>> {
+    let bytes: [u8] = f.data.view_of()
+    let .Some(cur) = Node.decode_checked(f.ver, f.root_pos, bytes) else { return .None }
+    let rem: u64 = value
+    let key: Vec<u8> = Vec.with_capacity(32u64)
+    while !(cur.is_final && rem == cur.final_output.value()) {
+        let chosen: Option<Transition> = .None
+        let i: u64 = 0u64
+        let nt: u64 = cur.len()
+        while i < nt {
+            let .Some(t) = cur.transition_checked(bytes, i) else { return .None }
+            if t.out.value() <= rem {
+                chosen = .Some(t)
+            } else {
+                break
+            }
+            i += 1u64
+        }
+        let .Some(t) = chosen else { return .None }
+        rem -= t.out.value()
+        key.push(t.inp)
+        if t.addr != EMPTY_ADDRESS && t.addr >= cur.end {
+            return .None
+        }
+        let .Some(next_node) = Node.decode_checked(f.ver, t.addr, bytes) else { return .None }
+        cur = next_node
+    }
+    .Some(move key)
+}
+
+/// Single frame on the ordered DFS traversal stack.
+priv struct StreamFrame {
+    priv node: Node,
+    priv trans: u64,
+    priv out: Output,
+    priv aut_state: AutomatonState,
+}
+
+/// Lexicographically ordered DFS cursor over a `RawFst` (supports range bounds, prefix jump,
+/// and arbitrary `Automaton` filtering without copying the underlying FST buffer).
+pub struct RawStream {
+    priv aut: Automaton,
+    priv inp: Vec<u8>,
+    priv initial_output: Option<Output>,
+    priv initial_aut: Option<AutomatonState>,
+    priv stack: Vec<StreamFrame>,
+    priv end_at: Bound,
+}
+
+/// Construct a `RawStream` positioned at `min` bound with upper bound `max` and filter `aut`.
+pub fn RawStream.new(
+    fst: RawFst,
+    move aut: Automaton,
+    move min: Bound,
+    move max: Bound,
+) -> RawStream {
+    let s: RawStream = RawStream {
+        aut,
+        inp: Vec.with_capacity(32u64),
+        initial_output: .None,
+        initial_aut: .None,
+        stack: Vec.with_capacity(32u64),
+        end_at: max,
+    }
+    s.seek_min(fst, move min)
+    s
+}
+
+/// Construct a `RawStream` that jumps directly in O(|prefix|) to the subtree for `prefix`,
+/// yielding only keys beginning with `prefix` (optionally filtered by `aut` and `max` bound).
+pub fn RawStream.new_prefix(
+    fst: RawFst,
+    prefix: [u8],
+    move aut: Automaton,
+    move max: Bound,
+) -> RawStream {
+    let s: RawStream = RawStream {
+        aut,
+        inp: Vec.with_capacity(prefix.len() + 16u64),
+        initial_output: .None,
+        initial_aut: .None,
+        stack: Vec.with_capacity(32u64),
+        end_at: max,
+    }
+    if prefix.is_empty() {
+        s.seek_min(fst, .Unbounded)
+        return s
+    }
+    let bytes: [u8] = fst.data.view_of()
+    let .Some(cur) = Node.decode_checked(fst.ver, fst.root_pos, bytes) else { return s }
+    let out: Output = Output.zero()
+    let aut_st: AutomatonState = s.aut.start()
+    for i in 0u64..prefix.len() {
+        if !s.aut.can_match(aut_st) {
+            return s
+        }
+        let b: u8 = prefix[i]
+        let .Some(ti) = cur.find_input(bytes, b) else { return s }
+        let .Some(t) = cur.transition_checked(bytes, ti) else { return s }
+        let .Some(next_out) = out.cat_checked(t.out) else { return s }
+        if t.addr != EMPTY_ADDRESS && t.addr >= cur.end {
+            return s
+        }
+        let .Some(next_node) = Node.decode_checked(fst.ver, t.addr, bytes) else { return s }
+        aut_st = s.aut.accept(aut_st, b)
+        out = next_out
+        cur = next_node
+        s.inp.push(b)
+    }
+    if !s.aut.can_match(aut_st) {
+        return s
+    }
+    if cur.is_final {
+        if out.cat_checked(cur.final_output) is .Some(fout) {
+            s.initial_output = .Some(fout)
+            s.initial_aut = .Some(aut_st.clone())
+        }
+    }
+    s.stack.push(StreamFrame {
+        node: cur,
+        trans: 0u64,
+        out,
+        aut_state: move aut_st,
+    })
+    s
+}
+
+/// Position the DFS stack at the smallest key satisfying `min`.
+priv fn RawStream.seek_min(mut s: RawStream, fst: RawFst, move min: Bound) {
+    let bytes: [u8] = fst.data.view_of()
+    let .Some(root) = Node.decode_checked(fst.ver, fst.root_pos, bytes) else { return }
+    if min.is_empty() {
+        let start_st: AutomatonState = s.aut.start()
+        if min.is_inclusive() && root.is_final {
+            s.initial_output = .Some(root.final_output)
+            s.initial_aut = .Some(start_st.clone())
+        }
+        s.stack.push(StreamFrame {
+            node: root,
+            trans: 0u64,
+            out: Output.zero(),
+            aut_state: move start_st,
+        })
+        return
+    }
+    let inclusive: bool = min.is_inclusive()
+    let key: Vec<u8> = match min {
+        .Included(v) => v,
+        .Excluded(v) => v,
+        .Unbounded => Vec.new<u8>(),
+    }
+    let cur: Node = root
+    let out: Output = Output.zero()
+    let aut_st: AutomatonState = s.aut.start()
+    for ki in 0u64..key.len() {
+        let b: u8 = key[ki]
+        match cur.find_input(bytes, b) {
+            .Some(ti) => {
+                let .Some(t) = cur.transition_checked(bytes, ti) else {
+                    s.stack.clear()
+                    return
+                }
+                let .Some(next_out) = out.cat_checked(t.out) else {
+                    s.stack.clear()
+                    return
+                }
+                if t.addr != EMPTY_ADDRESS && t.addr >= cur.end {
+                    s.stack.clear()
+                    return
+                }
+                let .Some(next_node) = Node.decode_checked(fst.ver, t.addr, bytes) else {
+                    s.stack.clear()
+                    return
+                }
+                let next_aut: AutomatonState = s.aut.accept(aut_st, b)
+                s.inp.push(b)
+                s.stack.push(StreamFrame {
+                    node: cur,
+                    trans: ti + 1u64,
+                    out,
+                    aut_state: move aut_st,
+                })
+                out = next_out
+                cur = next_node
+                aut_st = move next_aut
+            }
+            .None => {
+                let gt_idx: u64 = cur.first_input_gt(bytes, b)
+                s.stack.push(StreamFrame {
+                    node: cur,
+                    trans: gt_idx,
+                    out,
+                    aut_state: move aut_st,
+                })
+                return
+            }
+        }
+    }
+    if !s.stack.is_empty() {
+        let last: u64 = s.stack.len() - 1u64
+        if inclusive {
+            s.stack[last].trans = s.stack[last].trans - 1u64
+            let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
+        } else {
+            s.stack.push(StreamFrame {
+                node: cur,
+                trans: 0u64,
+                out,
+                aut_state: move aut_st,
+            })
+        }
+    }
+}
+
+/// Advance the cursor to the next matching `(key, value)` entry in lexicographic order.
+pub fn RawStream.next(mut s: RawStream, fst: RawFst) -> Option<Entry> {
+    if s.initial_output is .Some(init_out) {
+        s.initial_output = .None
+        let init_st: AutomatonState = match s.initial_aut {
+            .Some(st) => st.clone(),
+            .None => s.aut.start(),
+        }
+        s.initial_aut = .None
+        if s.end_at.exceeded_by(s.inp.view_of()) {
+            s.stack.clear()
+            return .None
+        }
+        if s.aut.is_match(init_st) {
+            return .Some(Entry.new(s.inp.clone(), init_out.value()))
+        }
+    }
+    let bytes: [u8] = fst.data.view_of()
+    while !s.stack.is_empty() {
+        let frame: StreamFrame = try { s.stack.pop()? } catch { std.NotFound => return .None }
+        if frame.trans >= frame.node.len() || !s.aut.can_match(frame.aut_state) {
+            if !s.stack.is_empty() {
+                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
+            }
+            continue
+        }
+        let .Some(t) = frame.node.transition_checked(bytes, frame.trans) else {
+            if !s.stack.is_empty() {
+                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
+            }
+            continue
+        }
+        let .Some(next_out) = frame.out.cat_checked(t.out) else {
+            if !s.stack.is_empty() {
+                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
+            }
+            continue
+        }
+        if t.addr != EMPTY_ADDRESS && t.addr >= frame.node.end {
+            if !s.stack.is_empty() {
+                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
+            }
+            continue
+        }
+        let .Some(next_node) = Node.decode_checked(fst.ver, t.addr, bytes) else {
+            if !s.stack.is_empty() {
+                let _ = try { s.inp.pop()? } catch { std.NotFound => 0u8 }
+            }
+            continue
+        }
+        let next_aut: AutomatonState = s.aut.accept(frame.aut_state, t.inp)
+        let matched: bool = s.aut.is_match(next_aut)
+        s.inp.push(t.inp)
+        s.stack.push(StreamFrame {
+            node: frame.node,
+            trans: frame.trans + 1u64,
+            out: frame.out,
+            aut_state: frame.aut_state,
+        })
+        s.stack.push(StreamFrame {
+            node: next_node,
+            trans: 0u64,
+            out: next_out,
+            aut_state: move next_aut,
+        })
+        if s.end_at.exceeded_by(s.inp.view_of()) {
+            s.stack.clear()
+            return .None
+        }
+        if next_node.is_final && matched {
+            if next_out.cat_checked(next_node.final_output) is .Some(final_val) {
+                return .Some(Entry.new(s.inp.clone(), final_val.value()))
+            }
+        }
+    }
+    .None
+}
+
+/// Drain all remaining entries from this stream into a `Vec<Entry>`.
+pub fn RawStream.collect(move s: RawStream, fst: RawFst) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.new<Entry>()
+    while s.next(fst) is .Some(e) {
+        out.push(move e)
+    }
+    out
+}
+
+/// Drain all remaining keys into a `Vec<Vec<u8>>`.
+pub fn RawStream.collect_keys(move s: RawStream, fst: RawFst) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    while s.next(fst) is .Some(e) {
+        out.push(e.key)
+    }
+    out
+}
+
+/// Drain all remaining output values into a `Vec<u64>`.
+pub fn RawStream.collect_values(move s: RawStream, fst: RawFst) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    while s.next(fst) is .Some(e) {
+        out.push(e.value)
+    }
+    out
+}
+
+/// Drain all remaining entries as UTF-8 `StrEntry`s, failing with `Error.InvalidUtf8` on bad UTF-8.
+pub fn RawStream.collect_strs(move s: RawStream, fst: RawFst) -> Vec<StrEntry> fails { Error } {
+    let out: Vec<StrEntry> = Vec.new<StrEntry>()
+    while s.next(fst) is .Some(e) {
+        let k: str = try { std.text.from_utf8_slice(e.key.view_of())? } catch {
+            std.Malformed => fail .InvalidUtf8
+        }
+        out.push(StrEntry.new(move k, e.value))
+    }
+    out
+}
+
+/// Drain all remaining keys as UTF-8 strings.
+pub fn RawStream.collect_str_keys(move s: RawStream, fst: RawFst) -> Vec<str> fails { Error } {
+    let out: Vec<str> = Vec.new<str>()
+    while s.next(fst) is .Some(e) {
+        let k: str = try { std.text.from_utf8_slice(e.key.view_of())? } catch {
+            std.Malformed => fail .InvalidUtf8
+        }
+        out.push(move k)
+    }
+    out
+}
+
+/// Ordered key-value stream over an `FstMap`.
+pub struct Stream {
+    priv inner: RawStream,
+}
+
+/// Advance this stream over `map` to the next `(key, value)` entry.
+pub fn Stream.next(mut s: Stream, map: FstMap) -> Option<Entry> {
+    s.inner.next(map.raw)
+}
+
+/// Collect all remaining `(key, value)` entries.
+pub fn Stream.collect(move s: Stream, map: FstMap) -> Vec<Entry> {
+    s.inner.collect(map.raw)
+}
+
+/// Collect all remaining raw byte keys.
+pub fn Stream.collect_keys(move s: Stream, map: FstMap) -> Vec<Vec<u8>> {
+    s.inner.collect_keys(map.raw)
+}
+
+/// Collect all remaining values.
+pub fn Stream.collect_values(move s: Stream, map: FstMap) -> Vec<u64> {
+    s.inner.collect_values(map.raw)
+}
+
+/// Collect all remaining entries decoded as UTF-8 strings.
+pub fn Stream.collect_strs(move s: Stream, map: FstMap) -> Vec<StrEntry> fails { Error } {
+    s.inner.collect_strs(map.raw)?
+}
+
+/// Collect all remaining keys decoded as UTF-8 strings.
+pub fn Stream.collect_str_keys(move s: Stream, map: FstMap) -> Vec<str> fails { Error } {
+    s.inner.collect_str_keys(map.raw)?
+}
+
+/// Range-bounded ordered stream over an `FstMap` (supports `.ge`, `.gt`, `.le`, `.lt` queries).
+pub struct RangeStream {
+    priv inner: RawStream,
+}
+
+/// Advance this range stream over `map` to the next `(key, value)` entry.
+pub fn RangeStream.next(mut s: RangeStream, map: FstMap) -> Option<Entry> {
+    s.inner.next(map.raw)
+}
+
+/// Collect all remaining `(key, value)` entries in the range.
+pub fn RangeStream.collect(move s: RangeStream, map: FstMap) -> Vec<Entry> {
+    s.inner.collect(map.raw)
+}
+
+/// Collect all remaining raw byte keys in the range.
+pub fn RangeStream.collect_keys(move s: RangeStream, map: FstMap) -> Vec<Vec<u8>> {
+    s.inner.collect_keys(map.raw)
+}
+
+/// Collect all remaining values in the range.
+pub fn RangeStream.collect_values(move s: RangeStream, map: FstMap) -> Vec<u64> {
+    s.inner.collect_values(map.raw)
+}
+
+/// Collect all remaining entries in the range decoded as UTF-8 strings.
+pub fn RangeStream.collect_strs(move s: RangeStream, map: FstMap) -> Vec<StrEntry> fails { Error } {
+    s.inner.collect_strs(map.raw)?
+}
+
+/// Ordered key stream over an `FstSet`.
+pub struct SetStream {
+    priv inner: RawStream,
+}
+
+/// Advance this set stream over `set` to the next byte key.
+pub fn SetStream.next(mut s: SetStream, set: FstSet) -> Option<Vec<u8>> {
+    match s.inner.next(set.raw) {
+        .Some(e) => .Some(e.key),
+        .None => .None,
+    }
+}
+
+/// Collect all remaining raw byte keys.
+pub fn SetStream.collect(move s: SetStream, set: FstSet) -> Vec<Vec<u8>> {
+    s.inner.collect_keys(set.raw)
+}
+
+/// Collect all remaining keys decoded as UTF-8 strings.
+pub fn SetStream.collect_strs(move s: SetStream, set: FstSet) -> Vec<str> fails { Error } {
+    s.inner.collect_str_keys(set.raw)?
+}
+
+/// Fluent builder for configuring range (`ge`, `gt`, `le`, `lt`) and automaton queries.
+pub struct RangeQuery {
+    priv min: Bound,
+    priv max: Bound,
+    priv aut: Automaton,
+}
+
+/// Create an unbounded `RangeQuery` matching all keys.
+pub fn RangeQuery.new() -> RangeQuery {
+    RangeQuery { min: .Unbounded, max: .Unbounded, aut: .Always }
+}
+
+/// Set inclusive lower bound (`key >= bound`).
+pub fn RangeQuery.ge(move q: RangeQuery, bound: [u8]) -> RangeQuery {
+    RangeQuery { min: Bound.included(bound), max: q.max, aut: q.aut }
+}
+
+/// Set inclusive UTF-8 lower bound (`key >= bound`).
+pub fn RangeQuery.ge_str(move q: RangeQuery, bound: str) -> RangeQuery {
+    RangeQuery { min: Bound.included_str(bound), max: q.max, aut: q.aut }
+}
+
+/// Set exclusive lower bound (`key > bound`).
+pub fn RangeQuery.gt(move q: RangeQuery, bound: [u8]) -> RangeQuery {
+    RangeQuery { min: Bound.excluded(bound), max: q.max, aut: q.aut }
+}
+
+/// Set exclusive UTF-8 lower bound (`key > bound`).
+pub fn RangeQuery.gt_str(move q: RangeQuery, bound: str) -> RangeQuery {
+    RangeQuery { min: Bound.excluded_str(bound), max: q.max, aut: q.aut }
+}
+
+/// Set inclusive upper bound (`key <= bound`).
+pub fn RangeQuery.le(move q: RangeQuery, bound: [u8]) -> RangeQuery {
+    RangeQuery { min: q.min, max: Bound.included(bound), aut: q.aut }
+}
+
+/// Set inclusive UTF-8 upper bound (`key <= bound`).
+pub fn RangeQuery.le_str(move q: RangeQuery, bound: str) -> RangeQuery {
+    RangeQuery { min: q.min, max: Bound.included_str(bound), aut: q.aut }
+}
+
+/// Set exclusive upper bound (`key < bound`).
+pub fn RangeQuery.lt(move q: RangeQuery, bound: [u8]) -> RangeQuery {
+    RangeQuery { min: q.min, max: Bound.excluded(bound), aut: q.aut }
+}
+
+/// Set exclusive UTF-8 upper bound (`key < bound`).
+pub fn RangeQuery.lt_str(move q: RangeQuery, bound: str) -> RangeQuery {
+    RangeQuery { min: q.min, max: Bound.excluded_str(bound), aut: q.aut }
+}
+
+/// Attach a filter `Automaton` to this range query.
+pub fn RangeQuery.with_automaton(move q: RangeQuery, move aut: Automaton) -> RangeQuery {
+    RangeQuery { min: q.min, max: q.max, aut }
+}
+
+/// Materialize this query as a `RangeStream` over `map`.
+pub fn RangeQuery.stream_map(move q: RangeQuery, map: FstMap) -> RangeStream {
+    RangeStream { inner: RawStream.new(map.raw, move q.aut, move q.min, move q.max) }
+}
+
+/// Materialize this query as a `SetStream` over `set`.
+pub fn RangeQuery.stream_set(move q: RangeQuery, set: FstSet) -> SetStream {
+    SetStream { inner: RawStream.new(set.raw, move q.aut, move q.min, move q.max) }
+}
+
+/// Stream all entries from `RawFst`.
+pub fn RawFst.stream(f: RawFst) -> RawStream {
+    RawStream.new(f, .Always, .Unbounded, .Unbounded)
+}
+
+/// Stream entries in `[min, max]` from `RawFst`.
+pub fn RawFst.range(f: RawFst, move min: Bound, move max: Bound) -> RawStream {
+    RawStream.new(f, .Always, move min, move max)
+}
+
+/// Jump directly to `prefix` in O(|prefix|) and stream all matching entries.
+pub fn RawFst.prefix(f: RawFst, p: [u8]) -> RawStream {
+    RawStream.new_prefix(f, p, .Always, .Unbounded)
+}
+
+/// Stream all entries matching `aut`.
+pub fn RawFst.search(f: RawFst, move aut: Automaton) -> RawStream {
+    RawStream.new(f, move aut, .Unbounded, .Unbounded)
+}
+
+/// Stream entries matching `aut` within bounds `[min, max]`.
+pub fn RawFst.search_range(
+    f: RawFst,
+    move aut: Automaton,
+    move min: Bound,
+    move max: Bound,
+) -> RawStream {
+    RawStream.new(f, move aut, move min, move max)
+}
+
+/// Compressed, immutable, lexicographically ordered map from `[u8]` keys to `u64` values.
+pub struct FstMap {
+    priv raw: RawFst,
+}
+
+/// Construct an empty `FstMap`.
+pub fn FstMap.empty() -> FstMap {
+    FstMap { raw: RawFst.empty() }
+}
+
+/// Open an `FstMap` from serialized bytes with full header/footer/checksum/DAG validation.
+pub fn FstMap.from_bytes(move bytes: Vec<u8>) -> FstMap fails { Error } {
+    FstMap { raw: RawFst.from_bytes(move bytes)? }
+}
+
+/// Open an `FstMap` validating header/footer only (still 100% trap-free on reads).
+pub fn FstMap.from_bytes_unverified(move bytes: Vec<u8>) -> FstMap fails { Error } {
+    FstMap { raw: RawFst.from_bytes_unverified(move bytes)? }
+}
+
+/// Build an `FstMap` from a slice of pre-sorted `Entry` items.
+pub fn FstMap.from_sorted(entries: [Entry]) -> FstMap fails { Error } {
+    let b: MapBuilder = MapBuilder.new()
+    for i in 0u64..entries.len() {
+        b.insert(entries[i].key.view_of(), entries[i].value)?
+    }
+    b.into_map()
+}
+
+/// Build an `FstMap` from a slice of pre-sorted UTF-8 `StrEntry` items.
+pub fn FstMap.from_sorted_strs(entries: [StrEntry]) -> FstMap fails { Error } {
+    let b: MapBuilder = MapBuilder.new()
+    for i in 0u64..entries.len() {
+        b.insert_str(entries[i].key, entries[i].value)?
+    }
+    b.into_map()
+}
+
+/// Verify the embedded masked CRC32C checksum.
+pub fn FstMap.verify(m: FstMap) fails { Error } {
+    m.raw.verify()?
+}
+
+/// Look up the `u64` value associated with byte slice `key`.
+@inline
+pub fn FstMap.get(m: FstMap, key: [u8]) -> Option<u64> {
+    match m.raw.get(key) {
+        .Some(o) => .Some(o.value()),
+        .None => .None,
+    }
+}
+
+/// Look up the `u64` value associated with UTF-8 string `s`.
+@inline
+pub fn FstMap.get_str(m: FstMap, s: str) -> Option<u64> {
+    let bs: [u8] = s
+    m.get(bs)
+}
+
+/// True iff `key` is present in this map.
+@inline
+pub fn FstMap.contains(m: FstMap, key: [u8]) -> bool {
+    m.raw.contains_key(key)
+}
+
+/// True iff UTF-8 string `s` is present in this map.
+@inline
+pub fn FstMap.contains_str(m: FstMap, s: str) -> bool {
+    let bs: [u8] = s
+    m.raw.contains_key(bs)
+}
+
+/// Reverse lookup by value (when values are monotonically increasing in key order).
+pub fn FstMap.get_key(m: FstMap, value: u64) -> Option<Vec<u8>> {
+    m.raw.get_key(value)
+}
+
+/// Number of key-value entries in this map.
+@inline
+pub fn FstMap.len(m: FstMap) -> u64 {
+    m.raw.len()
+}
+
+/// True iff this map contains zero entries.
+@inline
+pub fn FstMap.is_empty(m: FstMap) -> bool {
+    m.raw.is_empty()
+}
+
+/// Serialized size in bytes.
+@inline
+pub fn FstMap.size(m: FstMap) -> u64 {
+    m.raw.size()
+}
+
+/// Zero-copy slice view of the serialized FST bytes.
+@inline
+pub fn FstMap.as_bytes(m: FstMap) -> [u8] from { m } {
+    m.raw.as_bytes()
+}
+
+/// Return a cloned `Vec<u8>` copy of the serialized FST bytes.
+pub fn FstMap.to_vec(m: FstMap) -> Vec<u8> {
+    m.raw.to_vec()
+}
+
+/// Consume this map and return its serialized byte buffer.
+pub fn FstMap.into_bytes(move m: FstMap) -> Vec<u8> {
+    m.raw.into_bytes()
+}
+
+/// Borrow the underlying `RawFst`.
+pub fn FstMap.as_raw(m: FstMap) -> view RawFst from { m } {
+    m.raw
+}
+
+/// Consume this map and return the underlying `RawFst`.
+pub fn FstMap.into_raw(move m: FstMap) -> RawFst {
+    m.raw
+}
+
+/// Ordered stream of all `(key, value)` entries.
+pub fn FstMap.stream(m: FstMap) -> Stream {
+    Stream { inner: m.raw.stream() }
+}
+
+/// Ordered stream of entries in `[min, max]`.
+pub fn FstMap.range(m: FstMap, move min: Bound, move max: Bound) -> RangeStream {
+    RangeStream { inner: m.raw.range(move min, move max) }
+}
+
+/// Ordered stream of entries starting with byte prefix `p` in O(|p| + k).
+pub fn FstMap.prefix(m: FstMap, p: [u8]) -> Stream {
+    Stream { inner: m.raw.prefix(p) }
+}
+
+/// Ordered stream of entries starting with UTF-8 prefix `p` in O(|p| + k).
+pub fn FstMap.prefix_str(m: FstMap, p: str) -> Stream {
+    let bs: [u8] = p
+    Stream { inner: m.raw.prefix(bs) }
+}
+
+/// Ordered stream of all entries whose keys are accepted by `aut`.
+pub fn FstMap.search(m: FstMap, move aut: Automaton) -> Stream {
+    Stream { inner: m.raw.search(move aut) }
+}
+
+/// Ordered stream of entries within `[min, max]` whose keys are accepted by `aut`.
+pub fn FstMap.search_range(
+    m: FstMap,
+    move aut: Automaton,
+    move min: Bound,
+    move max: Bound,
+) -> RangeStream {
+    RangeStream { inner: m.raw.search_range(move aut, move min, move max) }
+}
+
+/// Convenience collector returning all `(key, value)` entries accepted by `aut`.
+pub fn FstMap.search_entries(m: FstMap, move aut: Automaton) -> Vec<Entry> {
+    let st: Stream = m.search(move aut)
+    st.collect(m)
+}
+
+/// Convenience collector returning all `(key, value)` entries starting with `p`.
+pub fn FstMap.prefix_entries(m: FstMap, p: [u8]) -> Vec<Entry> {
+    let st: Stream = m.prefix(p)
+    st.collect(m)
+}
+
+/// Convenience collector returning all `(key, value)` entries in `[min, max]`.
+pub fn FstMap.range_entries(m: FstMap, move min: Bound, move max: Bound) -> Vec<Entry> {
+    let st: RangeStream = m.range(move min, move max)
+    st.collect(m)
+}
+
+/// Compressed, immutable, lexicographically ordered set of `[u8]` byte strings.
+pub struct FstSet {
+    priv raw: RawFst,
+}
+
+/// Construct an empty `FstSet`.
+pub fn FstSet.empty() -> FstSet {
+    FstSet { raw: RawFst.empty() }
+}
+
+/// Open an `FstSet` from serialized bytes with full header/footer/checksum/DAG validation.
+pub fn FstSet.from_bytes(move bytes: Vec<u8>) -> FstSet fails { Error } {
+    FstSet { raw: RawFst.from_bytes(move bytes)? }
+}
+
+/// Open an `FstSet` validating header/footer only (still 100% trap-free on reads).
+pub fn FstSet.from_bytes_unverified(move bytes: Vec<u8>) -> FstSet fails { Error } {
+    FstSet { raw: RawFst.from_bytes_unverified(move bytes)? }
+}
+
+/// Build an `FstSet` from a slice of pre-sorted UTF-8 strings.
+pub fn FstSet.from_sorted_strs(keys: [str]) -> FstSet fails { Error } {
+    let b: SetBuilder = SetBuilder.new()
+    for i in 0u64..keys.len() {
+        b.insert_str(keys[i])?
+    }
+    b.into_set()
+}
+
+/// Verify the embedded masked CRC32C checksum.
+pub fn FstSet.verify(s: FstSet) fails { Error } {
+    s.raw.verify()?
+}
+
+/// True iff byte slice `key` is a member of this set.
+@inline
+pub fn FstSet.contains(s: FstSet, key: [u8]) -> bool {
+    s.raw.contains_key(key)
+}
+
+/// True iff UTF-8 string `key` is a member of this set.
+@inline
+pub fn FstSet.contains_str(s: FstSet, key: str) -> bool {
+    let bs: [u8] = key
+    s.raw.contains_key(bs)
+}
+
+/// Number of unique keys in this set.
+@inline
+pub fn FstSet.len(s: FstSet) -> u64 {
+    s.raw.len()
+}
+
+/// True iff this set is empty.
+@inline
+pub fn FstSet.is_empty(s: FstSet) -> bool {
+    s.raw.is_empty()
+}
+
+/// Serialized size in bytes.
+@inline
+pub fn FstSet.size(s: FstSet) -> u64 {
+    s.raw.size()
+}
+
+/// Zero-copy slice view of the serialized FST bytes.
+@inline
+pub fn FstSet.as_bytes(s: FstSet) -> [u8] from { s } {
+    s.raw.as_bytes()
+}
+
+/// Return a cloned `Vec<u8>` copy of the serialized FST bytes.
+pub fn FstSet.to_vec(s: FstSet) -> Vec<u8> {
+    s.raw.to_vec()
+}
+
+/// Consume this set and return its serialized byte buffer.
+pub fn FstSet.into_bytes(move s: FstSet) -> Vec<u8> {
+    s.raw.into_bytes()
+}
+
+/// Borrow the underlying `RawFst`.
+pub fn FstSet.as_raw(s: FstSet) -> view RawFst from { s } {
+    s.raw
+}
+
+/// Consume this set and return the underlying `RawFst`.
+pub fn FstSet.into_raw(move s: FstSet) -> RawFst {
+    s.raw
+}
+
+/// Ordered stream of all keys in this set.
+pub fn FstSet.stream(s: FstSet) -> SetStream {
+    SetStream { inner: s.raw.stream() }
+}
+
+/// Ordered stream of keys in `[min, max]`.
+pub fn FstSet.range(s: FstSet, move min: Bound, move max: Bound) -> SetStream {
+    SetStream { inner: s.raw.range(move min, move max) }
+}
+
+/// Ordered stream of keys starting with byte prefix `p` in O(|p| + k).
+pub fn FstSet.prefix(s: FstSet, p: [u8]) -> SetStream {
+    SetStream { inner: s.raw.prefix(p) }
+}
+
+/// Ordered stream of keys starting with UTF-8 prefix `p` in O(|p| + k).
+pub fn FstSet.prefix_str(s: FstSet, p: str) -> SetStream {
+    let bs: [u8] = p
+    SetStream { inner: s.raw.prefix(bs) }
+}
+
+/// Ordered stream of keys matching `aut`.
+pub fn FstSet.search(s: FstSet, move aut: Automaton) -> SetStream {
+    SetStream { inner: s.raw.search(move aut) }
+}
+
+/// Ordered stream of keys in `[min, max]` matching `aut`.
+pub fn FstSet.search_range(
+    s: FstSet,
+    move aut: Automaton,
+    move min: Bound,
+    move max: Bound,
+) -> SetStream {
+    SetStream { inner: s.raw.search_range(move aut, move min, move max) }
+}
+
+/// Convenience collector returning all keys matching `aut`.
+pub fn FstSet.search_keys(s: FstSet, move aut: Automaton) -> Vec<Vec<u8>> {
+    let st: SetStream = s.search(move aut)
+    st.collect(s)
+}
+
+/// True iff sets `a` and `b` share no common keys (zero-copy lockstep O(|a| + |b|)).
+pub fn FstSet.is_disjoint(a: FstSet, b: FstSet) -> bool {
+    let sa: SetStream = a.stream()
+    let sb: SetStream = b.stream()
+    let cur_a: Option<Vec<u8>> = sa.next(a)
+    let cur_b: Option<Vec<u8>> = sb.next(b)
+    while true {
+        match (cur_a, cur_b) {
+            (.Some(ka), .Some(kb)) => {
+                let ord: Ordering = std.bytes.cmp(ka.view_of(), kb.view_of())
+                if ord == .Equal {
+                    return false
+                } else if ord == .Less {
+                    cur_a = sa.next(a)
+                    cur_b = .Some(move kb)
+                } else {
+                    cur_a = .Some(move ka)
+                    cur_b = sb.next(b)
+                }
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// True iff every key in `a` is also present in `b` (zero-copy lockstep O(|a| + |b|)).
+pub fn FstSet.is_subset(a: FstSet, b: FstSet) -> bool {
+    if a.len() > b.len() {
+        return false
+    }
+    let sa: SetStream = a.stream()
+    let sb: SetStream = b.stream()
+    let cur_a: Option<Vec<u8>> = sa.next(a)
+    let cur_b: Option<Vec<u8>> = sb.next(b)
+    while true {
+        match (cur_a, cur_b) {
+            (.None, _) => return true,
+            (.Some(_), .None) => return false,
+            (.Some(ka), .Some(kb)) => {
+                let ord: Ordering = std.bytes.cmp(ka.view_of(), kb.view_of())
+                if ord == .Equal {
+                    cur_a = sa.next(a)
+                    cur_b = sb.next(b)
+                } else if ord == .Less {
+                    return false
+                } else {
+                    cur_a = .Some(move ka)
+                    cur_b = sb.next(b)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// True iff `a` contains every key present in `b`.
+pub fn FstSet.is_superset(a: FstSet, b: FstSet) -> bool {
+    b.is_subset(a)
+}

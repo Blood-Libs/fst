@@ -1,0 +1,498 @@
+/// Multi-FST streaming set operations (`union`, `intersection`, `difference`,
+/// `symmetric_difference`) over arbitrarily many FSTs or filtered FST streams in O(N log K).
+namespace fst
+
+/// Kind of multi-stream set operation performed by an `OpStream`.
+@derive(Copy, Eq, Show)
+pub enum OpKind {
+    Union,
+    Intersection,
+    Difference,
+    SymmetricDifference,
+}
+
+/// One participating stream inside an `OpBuilder` / `OpStream`.
+priv struct OpSource {
+    priv fst: RawFst,
+    priv stream: RawStream,
+}
+
+priv fn OpSource.next(mut src: OpSource) -> Option<Entry> {
+    src.stream.next(src.fst)
+}
+
+/// Priority-queue element ordered so `std.BinaryHeap<OpSlot>` acts as a min-heap on `(key, idx)`.
+priv struct OpSlot {
+    priv idx: u64,
+    priv key: Vec<u8>,
+    priv value: u64,
+}
+
+impl Ord for OpSlot {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        // Reverse lexicographic order so BinaryHeap (max-heap) pops the smallest `(key, idx)`.
+        let kord: Ordering = std.bytes.cmp(a.key.view_of(), b.key.view_of())
+        match kord {
+            .Less => .Greater,
+            .Greater => .Less,
+            .Equal => {
+                if a.idx < b.idx {
+                    .Greater
+                } else if a.idx > b.idx {
+                    .Less
+                } else {
+                    .Equal
+                }
+            }
+        }
+    }
+
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+/// Min-heap coordinator over `K` ordered `OpSource` streams.
+priv struct StreamHeap {
+    priv sources: Vec<OpSource>,
+    priv heap: std.BinaryHeap<OpSlot>,
+    priv index_offset: u64,
+}
+
+priv fn StreamHeap.new(move sources: Vec<OpSource>, index_offset: u64) -> StreamHeap {
+    let sh: StreamHeap = StreamHeap {
+        sources,
+        heap: std.BinaryHeap.with_capacity<OpSlot>(16u64),
+        index_offset,
+    }
+    let n: u64 = sh.sources.len()
+    for i in 0u64..n {
+        sh.refill(i)
+    }
+    sh
+}
+
+priv fn StreamHeap.refill(mut sh: StreamHeap, src_idx: u64) {
+    if sh.sources[src_idx].next() is .Some(entry) {
+        sh.heap.push(OpSlot {
+            idx: src_idx + sh.index_offset,
+            key: entry.key,
+            value: entry.value,
+        })
+    }
+}
+
+priv fn StreamHeap.pop(mut sh: StreamHeap) -> Option<OpSlot> {
+    sh.heap.pop()
+}
+
+priv fn StreamHeap.pop_if_equal(mut sh: StreamHeap, key: [u8]) -> Option<OpSlot> {
+    let is_eq: bool = match sh.heap.peek_view() {
+        .Some(top) => std.bytes.cmp(top.key.view_of(), key) == .Equal,
+        .None => false,
+    }
+    if is_eq { sh.heap.pop() } else { .None }
+}
+
+priv fn StreamHeap.pop_if_le(mut sh: StreamHeap, key: [u8]) -> Option<OpSlot> {
+    let is_le: bool = match sh.heap.peek_view() {
+        .Some(top) => std.bytes.cmp(top.key.view_of(), key) != .Greater,
+        .None => false,
+    }
+    if is_le { sh.heap.pop() } else { .None }
+}
+
+priv fn StreamHeap.num_sources(sh: StreamHeap) -> u64 {
+    sh.sources.len()
+}
+
+/// Builder that collects multiple `FstMap`, `FstSet`, `RawFst`, or filtered/ranged streams
+/// to run streaming `union`, `intersection`, `difference`, or `symmetric_difference`.
+pub struct OpBuilder {
+    priv sources: Vec<OpSource>,
+}
+
+/// Create an empty `OpBuilder`.
+pub fn OpBuilder.new() -> OpBuilder {
+    OpBuilder { sources: Vec.new<OpSource>() }
+}
+
+/// Push a `RawFst` full stream onto this `OpBuilder`.
+pub fn OpBuilder.push_raw(mut b: OpBuilder, move fst: RawFst) {
+    let st: RawStream = fst.stream()
+    b.sources.push(OpSource { fst, stream: move st })
+}
+
+/// Fluent method adding a `RawFst` full stream.
+pub fn OpBuilder.add_raw(move b: OpBuilder, move fst: RawFst) -> OpBuilder {
+    b.push_raw(move fst)
+    b
+}
+
+/// Push a filtered/ranged `RawFst` stream onto this `OpBuilder`.
+pub fn OpBuilder.push_raw_filtered(
+    mut b: OpBuilder,
+    move fst: RawFst,
+    move aut: Automaton,
+    move min: Bound,
+    move max: Bound,
+) {
+    let st: RawStream = fst.search_range(move aut, move min, move max)
+    b.sources.push(OpSource { fst, stream: move st })
+}
+
+/// Fluent method adding a filtered/ranged `RawFst` stream.
+pub fn OpBuilder.add_raw_filtered(
+    move b: OpBuilder,
+    move fst: RawFst,
+    move aut: Automaton,
+    move min: Bound,
+    move max: Bound,
+) -> OpBuilder {
+    b.push_raw_filtered(move fst, move aut, move min, move max)
+    b
+}
+
+/// Push an `FstMap` full stream onto this `OpBuilder`.
+pub fn OpBuilder.push_map(mut b: OpBuilder, move map: FstMap) {
+    b.push_raw(map.into_raw())
+}
+
+/// Fluent method adding an `FstMap` full stream.
+pub fn OpBuilder.add_map(move b: OpBuilder, move map: FstMap) -> OpBuilder {
+    b.push_map(move map)
+    b
+}
+
+/// Fluent method adding an automaton-filtered `FstMap` stream.
+pub fn OpBuilder.add_map_search(
+    move b: OpBuilder,
+    move map: FstMap,
+    move aut: Automaton,
+) -> OpBuilder {
+    b.push_raw_filtered(map.into_raw(), move aut, .Unbounded, .Unbounded)
+    b
+}
+
+/// Fluent method adding a prefix-filtered `FstMap` stream (O(|p| + k) jump).
+pub fn OpBuilder.add_map_prefix(move b: OpBuilder, move map: FstMap, p: [u8]) -> OpBuilder {
+    let raw: RawFst = map.into_raw()
+    let st: RawStream = raw.prefix(p)
+    b.sources.push(OpSource { fst: move raw, stream: move st })
+    b
+}
+
+/// Fluent method adding a range- and automaton-filtered `FstMap` stream.
+pub fn OpBuilder.add_map_filtered(
+    move b: OpBuilder,
+    move map: FstMap,
+    move aut: Automaton,
+    move min: Bound,
+    move max: Bound,
+) -> OpBuilder {
+    b.push_raw_filtered(map.into_raw(), move aut, move min, move max)
+    b
+}
+
+/// Push an `FstSet` full stream onto this `OpBuilder`.
+pub fn OpBuilder.push_set(mut b: OpBuilder, move set: FstSet) {
+    b.push_raw(set.into_raw())
+}
+
+/// Fluent method adding an `FstSet` full stream.
+pub fn OpBuilder.add_set(move b: OpBuilder, move set: FstSet) -> OpBuilder {
+    b.push_set(move set)
+    b
+}
+
+/// Fluent method adding an automaton-filtered `FstSet` stream.
+pub fn OpBuilder.add_set_search(
+    move b: OpBuilder,
+    move set: FstSet,
+    move aut: Automaton,
+) -> OpBuilder {
+    b.push_raw_filtered(set.into_raw(), move aut, .Unbounded, .Unbounded)
+    b
+}
+
+/// Fluent method adding a prefix-filtered `FstSet` stream (O(|p| + k) jump).
+pub fn OpBuilder.add_set_prefix(move b: OpBuilder, move set: FstSet, p: [u8]) -> OpBuilder {
+    let raw: RawFst = set.into_raw()
+    let st: RawStream = raw.prefix(p)
+    b.sources.push(OpSource { fst: move raw, stream: move st })
+    b
+}
+
+/// Fluent method adding a range- and automaton-filtered `FstSet` stream.
+pub fn OpBuilder.add_set_filtered(
+    move b: OpBuilder,
+    move set: FstSet,
+    move aut: Automaton,
+    move min: Bound,
+    move max: Bound,
+) -> OpBuilder {
+    b.push_raw_filtered(set.into_raw(), move aut, move min, move max)
+    b
+}
+
+/// Number of input streams currently registered.
+pub fn OpBuilder.len(b: OpBuilder) -> u64 {
+    b.sources.len()
+}
+
+/// Streaming union of all added streams in lexicographic order.
+pub fn OpBuilder.union(move b: OpBuilder) -> OpStream {
+    OpStream {
+        kind: .Union,
+        primary: Vec.new<OpSource>(),
+        heap: StreamHeap.new(move b.sources, 0u64),
+    }
+}
+
+/// Streaming intersection of all added streams (keys present in every stream).
+pub fn OpBuilder.intersection(move b: OpBuilder) -> OpStream {
+    OpStream {
+        kind: .Intersection,
+        primary: Vec.new<OpSource>(),
+        heap: StreamHeap.new(move b.sources, 0u64),
+    }
+}
+
+/// Streaming set difference: keys in the first stream that do not appear in any subsequent stream.
+pub fn OpBuilder.difference(move b: OpBuilder) -> OpStream {
+    if b.sources.is_empty() {
+        return OpStream {
+            kind: .Difference,
+            primary: Vec.new<OpSource>(),
+            heap: StreamHeap.new(Vec.new<OpSource>(), 1u64),
+        }
+    }
+    let rest: Vec<OpSource> = Vec.with_capacity(b.sources.len() - 1u64)
+    let primary: Vec<OpSource> = Vec.with_capacity(1u64)
+    let idx: u64 = 0u64
+    for src in move b.sources {
+        if idx == 0u64 {
+            primary.push(move src)
+        } else {
+            rest.push(move src)
+        }
+        idx += 1u64
+    }
+    OpStream {
+        kind: .Difference,
+        primary,
+        heap: StreamHeap.new(move rest, 1u64),
+    }
+}
+
+/// Streaming symmetric difference: keys occurring in an odd number of added streams.
+pub fn OpBuilder.symmetric_difference(move b: OpBuilder) -> OpStream {
+    OpStream {
+        kind: .SymmetricDifference,
+        primary: Vec.new<OpSource>(),
+        heap: StreamHeap.new(move b.sources, 0u64),
+    }
+}
+
+/// Lazy O(N log K) streaming result of a multi-FST set operation.
+pub struct OpStream {
+    priv kind: OpKind,
+    priv primary: Vec<OpSource>,
+    priv heap: StreamHeap,
+}
+
+/// Yield the next `(key, Vec<IndexedValue>)` matching this set operation in lexicographic order.
+pub fn OpStream.next(mut s: OpStream) -> Option<OpEntry> {
+    match s.kind {
+        .Union => {
+            let .Some(first) = s.heap.pop() else { return .None }
+            let key: Vec<u8> = first.key
+            let vals: Vec<IndexedValue> = Vec.new<IndexedValue>()
+            vals.push(IndexedValue.new(first.idx, first.value))
+            s.heap.refill(first.idx)
+            while s.heap.pop_if_equal(key.view_of()) is .Some(dup) {
+                vals.push(IndexedValue.new(dup.idx, dup.value))
+                s.heap.refill(dup.idx)
+            }
+            .Some(OpEntry.new(move key, move vals))
+        }
+        .Intersection => {
+            let total: u64 = s.heap.num_sources()
+            if total == 0u64 {
+                return .None
+            }
+            while true {
+                let .Some(first) = s.heap.pop() else { return .None }
+                let key: Vec<u8> = first.key
+                let vals: Vec<IndexedValue> = Vec.new<IndexedValue>()
+                vals.push(IndexedValue.new(first.idx, first.value))
+                s.heap.refill(first.idx)
+                let popped: u64 = 1u64
+                while s.heap.pop_if_equal(key.view_of()) is .Some(dup) {
+                    vals.push(IndexedValue.new(dup.idx, dup.value))
+                    s.heap.refill(dup.idx)
+                    popped += 1u64
+                }
+                if popped == total {
+                    return .Some(OpEntry.new(move key, move vals))
+                }
+            }
+            .None
+        }
+        .SymmetricDifference => {
+            while true {
+                let .Some(first) = s.heap.pop() else { return .None }
+                let key: Vec<u8> = first.key
+                let vals: Vec<IndexedValue> = Vec.new<IndexedValue>()
+                vals.push(IndexedValue.new(first.idx, first.value))
+                s.heap.refill(first.idx)
+                let popped: u64 = 1u64
+                while s.heap.pop_if_equal(key.view_of()) is .Some(dup) {
+                    vals.push(IndexedValue.new(dup.idx, dup.value))
+                    s.heap.refill(dup.idx)
+                    popped += 1u64
+                }
+                if (popped % 2u64) == 1u64 {
+                    return .Some(OpEntry.new(move key, move vals))
+                }
+            }
+            .None
+        }
+        .Difference => {
+            if s.primary.is_empty() {
+                return .None
+            }
+            while true {
+                let .Some(entry) = s.primary[0u64].next() else { return .None }
+                let unique: bool = true
+                while s.heap.pop_if_le(entry.key.view_of()) is .Some(other) {
+                    if std.bytes.cmp(other.key.view_of(), entry.key.view_of()) == .Equal {
+                        unique = false
+                    }
+                    s.heap.refill(other.idx - 1u64)
+                }
+                if unique {
+                    let vals: Vec<IndexedValue> = Vec.new<IndexedValue>()
+                    vals.push(IndexedValue.new(0u64, entry.value))
+                    return .Some(OpEntry.new(entry.key, move vals))
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Collect all remaining `OpEntry` items.
+pub fn OpStream.collect(move s: OpStream) -> Vec<OpEntry> {
+    let out: Vec<OpEntry> = Vec.new<OpEntry>()
+    while s.next() is .Some(item) {
+        out.push(move item)
+    }
+    out
+}
+
+/// Collect all remaining raw byte keys.
+pub fn OpStream.collect_keys(move s: OpStream) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    while s.next() is .Some(item) {
+        out.push(item.key)
+    }
+    out
+}
+
+/// Collect all remaining keys decoded as UTF-8 strings.
+pub fn OpStream.collect_str_keys(move s: OpStream) -> Vec<str> fails { Error } {
+    let out: Vec<str> = Vec.new<str>()
+    while s.next() is .Some(item) {
+        let k: str = try { std.text.from_utf8_slice(item.key.view_of())? } catch {
+            std.Malformed => fail .InvalidUtf8
+        }
+        out.push(move k)
+    }
+    out
+}
+
+/// Collect all remaining entries, combining conflicting stream values with `merge`.
+pub fn OpStream.collect_merged(move s: OpStream, merge: [IndexedValue] -> u64) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.new<Entry>()
+    while s.next() is .Some(item) {
+        let v: u64 = merge(item.values.view_of())
+        out.push(Entry.new(item.key, v))
+    }
+    out
+}
+
+/// Collect remaining UTF-8 entries with values merged via `merge`.
+pub fn OpStream.collect_merged_strs(
+    move s: OpStream,
+    merge: [IndexedValue] -> u64,
+) -> Vec<StrEntry> fails { Error } {
+    let out: Vec<StrEntry> = Vec.new<StrEntry>()
+    while s.next() is .Some(item) {
+        let k: str = try { std.text.from_utf8_slice(item.key.view_of())? } catch {
+            std.Malformed => fail .InvalidUtf8
+        }
+        let v: u64 = merge(item.values.view_of())
+        out.push(StrEntry.new(move k, v))
+    }
+    out
+}
+
+/// Stream the set operation directly into a brand new compressed `FstMap` in O(N log K).
+pub fn OpStream.into_map(move s: OpStream, merge: [IndexedValue] -> u64) -> FstMap fails { Error } {
+    let b: MapBuilder = MapBuilder.new()
+    while s.next() is .Some(item) {
+        let v: u64 = merge(item.values.view_of())
+        b.insert(item.key.view_of(), v)?
+    }
+    b.into_map()
+}
+
+/// Stream the set operation directly into a brand new compressed `FstSet` in O(N log K).
+pub fn OpStream.into_set(move s: OpStream) -> FstSet fails { Error } {
+    let b: SetBuilder = SetBuilder.new()
+    while s.next() is .Some(item) {
+        b.insert(item.key.view_of())?
+    }
+    b.into_set()
+}
+
+/// Merge helper: sum all values across matching streams (wrapping on overflow).
+@overflow(wrap)
+pub fn merge_sum(vals: [IndexedValue]) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..vals.len() {
+        acc = acc + vals[i].value
+    }
+    acc
+}
+
+/// Merge helper: take the value from the lowest-indexed matching stream.
+pub fn merge_first(vals: [IndexedValue]) -> u64 {
+    if vals.is_empty() { 0u64 } else { vals[0u64].value }
+}
+
+/// Merge helper: take the value from the highest-indexed matching stream.
+pub fn merge_last(vals: [IndexedValue]) -> u64 {
+    if vals.is_empty() { 0u64 } else { vals[vals.len() - 1u64].value }
+}
+
+/// Merge helper: take the minimum value across matching streams.
+pub fn merge_min(vals: [IndexedValue]) -> u64 {
+    if vals.is_empty() { return 0u64 }
+    let best: u64 = vals[0u64].value
+    for i in 1u64..vals.len() {
+        if vals[i].value < best { best = vals[i].value }
+    }
+    best
+}
+
+/// Merge helper: take the maximum value across matching streams.
+pub fn merge_max(vals: [IndexedValue]) -> u64 {
+    if vals.is_empty() { return 0u64 }
+    let best: u64 = vals[0u64].value
+    for i in 1u64..vals.len() {
+        if vals[i].value > best { best = vals[i].value }
+    }
+    best
+}

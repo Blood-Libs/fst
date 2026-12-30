@@ -1,0 +1,273 @@
+/// Core types, errors, bounds, outputs, and transition descriptors for `fst`.
+namespace fst
+
+/// Binary format version emitted and supported by this library (compatible with FST v3).
+pub const VERSION: u64 = 3u64
+
+/// Sentinel compiled address representing the canonical empty final state (zero output, no transitions).
+pub const EMPTY_ADDRESS: u64 = 0u64
+
+/// Sentinel compiled address representing an absent or uninitialized node pointer.
+pub const NONE_ADDRESS: u64 = 1u64
+
+/// Fixed 16-byte header size: `version: u64` + `fst_type: u64`.
+priv const HEADER_SIZE: u64 = 16u64
+
+/// Transition count threshold above which a 256-byte direct lookup index is emitted (v2+).
+priv const TRANS_INDEX_THRESHOLD: u64 = 32u64
+
+/// Errors returned while building, decoding, validating, or streaming a finite state transducer.
+@derive(Eq, Show)
+pub enum Error {
+    /// Serialized FST format version is unsupported (expected `1..=VERSION`).
+    Version {
+        pub expected: u64,
+        pub got: u64,
+    },
+    /// Buffer length, footer metadata, or root address violates the FST binary layout.
+    Format {
+        pub size: u64,
+    },
+    /// Stored masked CRC32C checksum does not match the computed checksum.
+    ChecksumMismatch {
+        pub expected: u32,
+        pub got: u32,
+    },
+    /// Verification was requested on an FST without an embedded checksum (version <= 2).
+    ChecksumMissing,
+    /// Attempted to insert a duplicate key into a `MapBuilder` or `RawBuilder.insert`.
+    DuplicateKey {
+        pub got: Vec<u8>,
+    },
+    /// Attempted to insert a key strictly less than the previous key in lexicographic order.
+    OutOfOrder {
+        pub previous: Vec<u8>,
+        pub got: Vec<u8>,
+    },
+    /// Serialized FST type tag did not match the expected type.
+    WrongType {
+        pub expected: u64,
+        pub got: u64,
+    },
+    /// Structural validation detected a malformed node, out-of-bounds delta, cycle, or unsorted edges.
+    CorruptData {
+        pub addr: u64,
+    },
+    /// A key emitted by a string-converting stream helper was not valid UTF-8.
+    InvalidUtf8,
+}
+
+/// Format an `Error` as a human-readable diagnostic message.
+pub fn Error.format(e: Error) -> str {
+    match e {
+        .Version { expected, got } => "unsupported FST version $got (expected <= $expected)",
+        .Format { size } => "invalid FST binary format (size $size bytes)",
+        .ChecksumMismatch { expected, got } => "FST checksum mismatch: expected $expected, got $got",
+        .ChecksumMissing => "FST does not contain a checksum (version <= 2)",
+        .DuplicateKey { got } => "duplicate key inserted (length ${got.len()} bytes)",
+        .OutOfOrder { previous, got } => "key inserted out of lexicographic order (prev len ${previous.len()}, got len ${got.len()})",
+        .WrongType { expected, got } => "unexpected FST type tag: expected $expected, got $got",
+        .CorruptData { addr } => "corrupt FST node or transition structure at address $addr",
+        .InvalidUtf8 => "key bytes are not valid UTF-8",
+    }
+}
+
+/// Additive monoid output value (`u64`) carried along FST transitions and final states.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Output {
+    priv val: u64,
+}
+
+/// Construct an `Output` wrapping `v`.
+@inline
+pub fn Output.new(v: u64) -> Output {
+    Output { val: v }
+}
+
+/// The additive identity output (`0`).
+@inline
+pub fn Output.zero() -> Output {
+    Output { val: 0u64 }
+}
+
+/// Extract the underlying `u64` value.
+@inline
+pub fn Output.value(o: Output) -> u64 {
+    o.val
+}
+
+/// True iff this output is `0`.
+@inline
+pub fn Output.is_zero(o: Output) -> bool {
+    o.val == 0u64
+}
+
+/// Common prefix of two outputs under `(u64, +, min)`: `min(a, b)`.
+@inline
+pub fn Output.prefix(a: Output, b: Output) -> Output {
+    if a.val <= b.val { a } else { b }
+}
+
+/// Concatenate (add) two outputs during FST construction (guaranteed not to overflow).
+@inline
+pub fn Output.cat(a: Output, b: Output) -> Output {
+    Output { val: a.val + b.val }
+}
+
+/// Checked addition of two outputs for trap-free decoding of untrusted bytes.
+@inline
+pub fn Output.cat_checked(a: Output, b: Output) -> Option<Output> {
+    if b.val > std.u64.MAX - a.val {
+        .None
+    } else {
+        .Some(Output { val: a.val + b.val })
+    }
+}
+
+/// Subtract `b` from `a` (requires `a >= b`, guaranteed by `prefix` monotonicity).
+@inline
+pub fn Output.sub(a: Output, b: Output) -> Output requires a.val >= b.val {
+    Output { val: a.val - b.val }
+}
+
+/// A single directed edge from one FST state to another.
+@derive(Copy, Eq, Hash, Show)
+pub struct Transition {
+    /// Input byte labeling this edge.
+    pub inp: u8,
+    /// Output value contributed when traversing this edge.
+    pub out: Output,
+    /// Compiled byte address of the destination node (or `EMPTY_ADDRESS`).
+    pub addr: u64,
+}
+
+/// Construct a `Transition`.
+@inline
+pub fn Transition.new(inp: u8, out: Output, addr: u64) -> Transition {
+    Transition { inp, out, addr }
+}
+
+/// An occurrence of a key in one input stream of a multi-FST set operation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct IndexedValue {
+    /// Zero-based index of the input stream in the `OpBuilder`.
+    pub index: u64,
+    /// Value associated with the key in that stream (`0` for sets).
+    pub value: u64,
+}
+
+/// Construct an `IndexedValue`.
+@inline
+pub fn IndexedValue.new(index: u64, value: u64) -> IndexedValue {
+    IndexedValue { index, value }
+}
+
+/// A raw byte-key and `u64` value entry emitted by a map or raw FST stream.
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: Vec<u8>,
+    pub value: u64,
+}
+
+/// Construct an `Entry`.
+pub fn Entry.new(move key: Vec<u8>, value: u64) -> Entry {
+    Entry { key, value }
+}
+
+/// A UTF-8 string key and `u64` value entry emitted by string-converting stream collectors.
+@derive(Eq, Show)
+pub struct StrEntry {
+    pub key: str,
+    pub value: u64,
+}
+
+/// Construct a `StrEntry`.
+pub fn StrEntry.new(move key: str, value: u64) -> StrEntry {
+    StrEntry { key, value }
+}
+
+/// A key and all matching `(stream_index, value)` occurrences emitted by an `OpStream`.
+@derive(Eq, Show)
+pub struct OpEntry {
+    pub key: Vec<u8>,
+    pub values: Vec<IndexedValue>,
+}
+
+/// Construct an `OpEntry`.
+pub fn OpEntry.new(move key: Vec<u8>, move values: Vec<IndexedValue>) -> OpEntry {
+    OpEntry { key, values }
+}
+
+/// Inclusive, exclusive, or unbounded endpoint for lexicographic range queries.
+@derive(Eq, Show)
+pub enum Bound {
+    /// No bound on this side of the range.
+    Unbounded,
+    /// Inclusive bound (`>=` for min, `<=` for max).
+    Included(Vec<u8>),
+    /// Exclusive bound (`>` for min, `<` for max).
+    Excluded(Vec<u8>),
+}
+
+/// Construct an unbounded endpoint.
+pub fn Bound.unbounded() -> Bound {
+    .Unbounded
+}
+
+/// Construct an inclusive byte-slice bound.
+pub fn Bound.included(bs: [u8]) -> Bound {
+    .Included(clone_slice_bytes(bs))
+}
+
+/// Construct an inclusive UTF-8 string bound.
+pub fn Bound.included_str(s: str) -> Bound {
+    let bs: [u8] = s
+    .Included(clone_slice_bytes(bs))
+}
+
+/// Construct an exclusive byte-slice bound.
+pub fn Bound.excluded(bs: [u8]) -> Bound {
+    .Excluded(clone_slice_bytes(bs))
+}
+
+/// Construct an exclusive UTF-8 string bound.
+pub fn Bound.excluded_str(s: str) -> Bound {
+    let bs: [u8] = s
+    .Excluded(clone_slice_bytes(bs))
+}
+
+/// True iff `inp` exceeds this upper bound.
+pub fn Bound.exceeded_by(b: Bound, inp: [u8]) -> bool {
+    match b {
+        .Unbounded => false,
+        .Included(v) => std.bytes.cmp(inp, v.view_of()) == .Greater,
+        .Excluded(v) => std.bytes.cmp(inp, v.view_of()) != .Less,
+    }
+}
+
+/// True iff this bound is unbounded or specifies an empty byte slice.
+pub fn Bound.is_empty(b: Bound) -> bool {
+    match b {
+        .Unbounded => true,
+        .Included(v) => v.is_empty(),
+        .Excluded(v) => v.is_empty(),
+    }
+}
+
+/// True unless this bound is `Bound.Excluded`.
+pub fn Bound.is_inclusive(b: Bound) -> bool {
+    match b {
+        .Excluded(_) => false,
+        .Included(_) => true,
+        .Unbounded => true,
+    }
+}
+
+/// Copy a `[u8]` slice into an owned `Vec<u8>`.
+priv fn clone_slice_bytes(bs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        out.push(bs[i])
+    }
+    out
+}

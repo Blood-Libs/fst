@@ -1,0 +1,690 @@
+/// Automata (`Str`, `Prefix`, `Subsequence`, UTF-8/byte `Levenshtein`, boolean combinators),
+/// multi-FST `OpBuilder` streaming operations, brute-force parity, and `std.Tape` property tests.
+namespace fst
+
+priv fn make_set(keys: [str]) -> FstSet fails { Error } {
+    let b: SetBuilder = SetBuilder.new()
+    for i in 0u64..keys.len() {
+        b.insert_str(keys[i])?
+    }
+    b.into_set()
+}
+
+priv fn make_map(entries: [StrEntry]) -> FstMap fails { Error } {
+    let b: MapBuilder = MapBuilder.new()
+    for i in 0u64..entries.len() {
+        b.insert_str(entries[i].key, entries[i].value)?
+    }
+    b.into_map()
+}
+
+priv fn sort_and_dedup_bytes(move xs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    xs.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a.view_of(), b.view_of()) }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        if out.is_empty() || std.bytes.cmp(out[out.len() - 1u64].view_of(), xs[i].view_of()) != .Equal {
+            out.push(xs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn sort_and_dedup_strs(move xs: Vec<str>) -> Vec<str> {
+    xs.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        if out.is_empty() || out[out.len() - 1u64] != xs[i] {
+            out.push(xs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn assert_str_list(got: [str], want: [str]) {
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert got[i] == want[i]
+    }
+}
+
+test "upstream Str, Prefix, and Subsequence automata parity" {
+    let paths: [str; 3] = ["/home/projects/bar", "/home/projects/foo", "/tmp/foo"]
+    let set: FstSet = make_set(paths)?
+
+    assert_str_list(set.search(Automaton.str("/tmp/foo")).collect_strs(set)?.view_of(), ["/tmp/foo"])
+    assert set.search(Automaton.str("/var/log")).collect_strs(set)?.is_empty()
+    assert_str_list(
+        set.search(Automaton.str("/home").starts_with()).collect_strs(set)?.view_of(),
+        ["/home/projects/bar", "/home/projects/foo"],
+    )
+    assert_str_list(
+        set.search(Automaton.prefix("/home")).collect_strs(set)?.view_of(),
+        ["/home/projects/bar", "/home/projects/foo"],
+    )
+    assert_str_list(
+        set.search(Automaton.subsequence("hpf")).collect_strs(set)?.view_of(),
+        ["/home/projects/foo"],
+    )
+
+    // Classic upstream subsequence case.
+    let set2: FstSet = make_set([
+        "a foo bar",
+        "bannockburnsurrounded",
+        "foo",
+        "foo1",
+        "foobar",
+        "vatican",
+        "vation",
+    ])?
+    assert_str_list(
+        set2.search(Automaton.subsequence("for")).collect_strs(set2)?.view_of(),
+        ["a foo bar", "foobar"],
+    )
+    assert_str_list(
+        set2.search(Automaton.subsequence("nockbunsurrundd")).collect_strs(set2)?.view_of(),
+        ["bannockburnsurrounded"],
+    )
+    assert_str_list(
+        set2.search(Automaton.str("vati").starts_with()).collect_strs(set2)?.view_of(),
+        ["vatican", "vation"],
+    )
+}
+
+test "upstream Levenshtein ASCII, Unicode, and multi-byte shared-lead-byte accuracy" {
+    // 1. Upstream `levenshtein_simple`.
+    let set1: FstSet = make_set(["banana", "wood", "woof"])?
+    assert_str_list(
+        set1.search(Automaton.levenshtein("woog", 1u32)).collect_strs(set1)?.view_of(),
+        ["wood", "woof"],
+    )
+
+    // 2. Upstream doc example (`"foo"`, d = 1).
+    let set2: FstSet = make_set(["fa", "fo", "fob", "focus", "foo", "food", "foul"])?
+    assert_str_list(
+        set2.search(Automaton.levenshtein("foo", 1u32)).collect_strs(set2)?.view_of(),
+        ["fo", "fob", "foo", "food"],
+    )
+
+    // 3. Upstream `levenshtein_unicode` (`"snoman"`, d = 3 -> `"☃snowman☃"`).
+    let set3: FstSet = make_set(["banana", "wood", "woof", "☃snowman☃"])?
+    assert_str_list(
+        set3.search(Automaton.levenshtein("snoman", 3u32)).collect_strs(set3)?.view_of(),
+        ["☃snowman☃"],
+    )
+
+    // 4. Multi-byte UTF-8 characters sharing lead byte 0xE2 (`'☃'` E2 98 83, `'★'` E2 98 85, `'€'` E2 82 AC)
+    //    plus 2-byte (`'é'`), 4-byte (`'🦀'`), and ASCII!
+    let utf8_keys: Vec<str> = sort_and_dedup_strs([
+        "", "a", "café", "cafe", "naïve", "naive",
+        "€", "☃", "☃a", "★", "★a", "🦀", "🦀a", "🦀🦀",
+    ])
+    let set_u: FstSet = make_set(utf8_keys.view_of())?
+    let queries: [str; 5] = ["☃", "café", "🦀", "", "★a"]
+    for qi in 0u64..queries.len() {
+        for dist in 0u32..=2u32 {
+            let got: Vec<str> = set_u.search(Automaton.levenshtein(queries[qi], dist)).collect_strs(set_u)?
+            let expected: Vec<str> = Vec.new<str>()
+            for ki in 0u64..utf8_keys.len() {
+                if levenshtein_distance(queries[qi], utf8_keys[ki]) <= dist.to_u64() {
+                    expected.push(utf8_keys[ki].clone())
+                }
+            }
+            assert got == expected
+        }
+    }
+
+    // 5. Long query (> 31 chars) exercising `LevRow.Large` heap fallback!
+    let long_q: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let long_keys: Vec<str> = sort_and_dedup_strs([
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+        "abcdefghijklmnopqrstuvwxyz0123456780",
+        "abcdefghijklmnopqrstuvwxyz01234567",
+        "abcdefghijklmnopqrstuvwxyz0123456789000",
+        "zzz",
+    ])
+    let set_l: FstSet = make_set(long_keys.view_of())?
+    let got_l: Vec<str> = set_l.search(Automaton.levenshtein(long_q, 2u32)).collect_strs(set_l)?
+    let exp_l: Vec<str> = Vec.new<str>()
+    for ki in 0u64..long_keys.len() {
+        if levenshtein_distance(long_q, long_keys[ki]) <= 2u64 {
+            exp_l.push(long_keys[ki].clone())
+        }
+    }
+    assert got_l == exp_l
+}
+
+test "Levenshtein rejects invalid UTF-8 keys in UTF-8 mode and matches in byte mode" {
+    let b: SetBuilder = SetBuilder.new()
+    b.insert([0x61u8])?
+    b.insert([0x80u8])?
+    b.insert([0xc0u8, 0xafu8])?
+    b.insert([0xedu8, 0xa0u8, 0x80u8])?
+    let set: FstSet = b.into_set()
+
+    // In UTF-8 mode, invalid UTF-8 keys never match Levenshtein("", 3).
+    let got_u: Vec<Vec<u8>> = set.search(Automaton.levenshtein("", 3u32)).collect(set)
+    assert got_u.len() == 1u64
+    assert got_u[0u64] == [0x61u8]
+
+    // In byte mode, all 1..3-byte keys match byte distance <= 3 from empty.
+    let got_b: Vec<Vec<u8>> = set.search(Automaton.levenshtein_bytes([], 3u32)).collect(set)
+    assert got_b.len() == 4u64
+    assert levenshtein_distance_bytes([0x80u8, 0xffu8], [0x80u8]) == 1u64
+}
+
+test "upstream boolean combinators: Complement, StartsWith, Intersection, Union" {
+    // 1. complement_small
+    let s_comp: FstSet = make_set(["fa", "fo", "fob", "focus", "foo", "food", "foul"])?
+    assert_str_list(
+        s_comp.search(Automaton.levenshtein("foo", 1u32).complement()).collect_strs(s_comp)?.view_of(),
+        ["fa", "focus", "foul"],
+    )
+
+    // 2. startswith_small
+    let s_sw: FstSet = make_set([
+        "", "cooing", "fa", "fo", "fob", "focus", "foo", "food", "foul",
+        "fritter", "frothing",
+    ])?
+    assert_str_list(
+        s_sw.search(Automaton.levenshtein("foo", 1u32).starts_with()).collect_strs(s_sw)?.view_of(),
+        ["cooing", "fo", "fob", "focus", "foo", "food", "foul", "frothing"],
+    )
+
+    // 3. intersection_small
+    let s_int: FstSet = make_set(["fab", "fo", "fob", "focus", "foo", "food", "foul", "goo"])?
+    assert_str_list(
+        s_int
+            .search(Automaton.levenshtein("foo", 1u32).intersection(Automaton.str("fo").starts_with()))
+            .collect_strs(s_int)?
+            .view_of(),
+        ["fo", "fob", "foo", "food"],
+    )
+
+    // 4. union_small
+    let s_uni: FstSet = make_set(["fab", "fob", "focus", "foo", "food", "goo"])?
+    assert_str_list(
+        s_uni
+            .search(Automaton.levenshtein("foo", 1u32).union(Automaton.str("fo").starts_with()))
+            .collect_strs(s_uni)?
+            .view_of(),
+        ["fob", "focus", "foo", "food", "goo"],
+    )
+
+    // 5. De Morgan law & double negation check.
+    let lhs: Vec<str> = s_int
+        .search(Automaton.levenshtein("foo", 1u32).union(Automaton.subsequence("fu")).complement())
+        .collect_strs(s_int)?
+    let rhs: Vec<str> = s_int
+        .search(
+            Automaton.levenshtein("foo", 1u32).complement().intersection(
+                Automaton.subsequence("fu").complement(),
+            ),
+        )
+        .collect_strs(s_int)?
+    assert lhs == rhs
+
+    let dbl: Vec<str> = s_int
+        .search(Automaton.levenshtein("foo", 1u32).complement().complement())
+        .collect_strs(s_int)?
+    let raw: Vec<str> = s_int.search(Automaton.levenshtein("foo", 1u32)).collect_strs(s_int)?
+    assert dbl == raw
+}
+
+test "multi-FST OpBuilder union, intersection, difference, symmetric_difference and merge" {
+    // Sets union (disjoint and overlapping).
+    let u1: Vec<str> = OpBuilder.new()
+        .add_set(make_set(["a", "b", "c"])?)
+        .add_set(make_set(["x", "y", "z"])?)
+        .union()
+        .collect_str_keys()?
+    assert_str_list(u1.view_of(), ["a", "b", "c", "x", "y", "z"])
+
+    let u2: Vec<str> = OpBuilder.new()
+        .add_set(make_set(["aa", "b", "cc"])?)
+        .add_set(make_set(["b", "cc", "z"])?)
+        .union()
+        .collect_str_keys()?
+    assert_str_list(u2.view_of(), ["aa", "b", "cc", "z"])
+
+    // Maps union with value merging (`merge_sum`, `merge_first`, `merge_last`, `merge_min`, `merge_max`).
+    let m_a: FstMap = make_map([StrEntry.new("aa", 1u64), StrEntry.new("b", 2u64), StrEntry.new("cc", 3u64)])?
+    let m_b: FstMap = make_map([StrEntry.new("b", 1u64), StrEntry.new("cc", 2u64), StrEntry.new("z", 3u64)])?
+    let m_c: FstMap = make_map([StrEntry.new("b", 10u64)])?
+
+    let merged_sum: Vec<StrEntry> = OpBuilder.new()
+        .add_map(m_a.clone())
+        .add_map(m_b.clone())
+        .add_map(m_c.clone())
+        .union()
+        .collect_merged_strs(merge_sum)?
+    assert merged_sum == [
+        StrEntry.new("aa", 1u64),
+        StrEntry.new("b", 13u64),
+        StrEntry.new("cc", 5u64),
+        StrEntry.new("z", 3u64),
+    ]
+
+    let merged_min: Vec<StrEntry> = OpBuilder.new()
+        .add_map(m_a.clone())
+        .add_map(m_b.clone())
+        .add_map(m_c.clone())
+        .union()
+        .collect_merged_strs(merge_min)?
+    assert merged_min == [
+        StrEntry.new("aa", 1u64),
+        StrEntry.new("b", 1u64),
+        StrEntry.new("cc", 2u64),
+        StrEntry.new("z", 3u64),
+    ]
+
+    let merged_max: Vec<StrEntry> = OpBuilder.new()
+        .add_map(m_a.clone())
+        .add_map(m_b.clone())
+        .add_map(m_c.clone())
+        .union()
+        .collect_merged_strs(merge_max)?
+    assert merged_max == [
+        StrEntry.new("aa", 1u64),
+        StrEntry.new("b", 10u64),
+        StrEntry.new("cc", 3u64),
+        StrEntry.new("z", 3u64),
+    ]
+
+    let merged_last: Vec<StrEntry> = OpBuilder.new()
+        .add_map(m_a.clone())
+        .add_map(m_b.clone())
+        .add_map(m_c.clone())
+        .union()
+        .collect_merged_strs(merge_last)?
+    assert merged_last == [
+        StrEntry.new("aa", 1u64),
+        StrEntry.new("b", 10u64),
+        StrEntry.new("cc", 2u64),
+        StrEntry.new("z", 3u64),
+    ]
+
+    // Intersection (disjoint and 3-way overlap -> `into_map`).
+    assert OpBuilder.new()
+        .add_set(make_set(["a", "b", "c"])?)
+        .add_set(make_set(["x", "y", "z"])?)
+        .intersection()
+        .collect_str_keys()?
+        .is_empty()
+
+    let im_map: FstMap = OpBuilder.new()
+        .add_map(m_a)
+        .add_map(m_b)
+        .add_map(m_c)
+        .intersection()
+        .into_map(merge_sum)?
+    assert im_map.len() == 1u64
+    assert im_map.get_str("b") == .Some(13u64)
+
+    // Difference (including upstream issue #19 regression).
+    let d1: Vec<StrEntry> = OpBuilder.new()
+        .add_map(make_map([StrEntry.new("a", 1u64), StrEntry.new("b", 2u64), StrEntry.new("c", 3u64)])?)
+        .add_map(make_map([StrEntry.new("a", 1u64), StrEntry.new("b", 2u64)])?)
+        .add_map(make_map([StrEntry.new("a", 1u64)])?)
+        .difference()
+        .collect_merged_strs(merge_first)?
+    assert d1 == [StrEntry.new("c", 3u64)]
+
+    let d_reg1: Vec<str> = OpBuilder.new()
+        .add_set(make_set(["a", "c"])?)
+        .add_set(make_set(["b", "c"])?)
+        .difference()
+        .collect_str_keys()?
+    assert_str_list(d_reg1.view_of(), ["a"])
+
+    let d_reg2: Vec<str> = OpBuilder.new()
+        .add_set(make_set(["bar", "foo"])?)
+        .add_set(make_set(["baz", "foo"])?)
+        .difference()
+        .collect_str_keys()?
+    assert_str_list(d_reg2.view_of(), ["bar"])
+
+    // Symmetric difference (odd occurrences across 3 maps) + `into_set`.
+    let sd: Vec<StrEntry> = OpBuilder.new()
+        .add_map(make_map([StrEntry.new("a", 1u64), StrEntry.new("b", 2u64), StrEntry.new("c", 3u64)])?)
+        .add_map(make_map([StrEntry.new("a", 1u64), StrEntry.new("b", 2u64)])?)
+        .add_map(make_map([StrEntry.new("a", 1u64)])?)
+        .symmetric_difference()
+        .collect_merged_strs(merge_sum)?
+    assert sd == [
+        StrEntry.new("a", 3u64),
+        StrEntry.new("c", 3u64),
+    ]
+
+    let sd_set: FstSet = OpBuilder.new()
+        .add_set(make_set(["a", "b", "c"])?)
+        .add_set(make_set(["b", "c", "d"])?)
+        .symmetric_difference()
+        .into_set()?
+    assert_str_list(sd_set.stream().collect_strs(sd_set)?.view_of(), ["a", "d"])
+
+    // Empty OpBuilder edge cases.
+    assert OpBuilder.new().union().collect().is_empty()
+    assert OpBuilder.new().intersection().collect().is_empty()
+    assert OpBuilder.new().difference().collect().is_empty()
+    assert OpBuilder.new().symmetric_difference().collect().is_empty()
+
+    // OpBuilder over filtered search streams equals combinator search!
+    let dict: FstSet = make_set([
+        "fab", "fact", "fade", "fall", "far", "fast", "fat",
+        "fo", "fob", "focus", "foo", "food", "foul", "goo",
+    ])?
+    let c_int: Vec<str> = dict
+        .search(Automaton.levenshtein("foo", 2u32).intersection(Automaton.prefix("fa")))
+        .collect_strs(dict)?
+    let op_int: Vec<str> = OpBuilder.new()
+        .add_set_search(dict.clone(), Automaton.levenshtein("foo", 2u32))
+        .add_set_prefix(dict.clone(), bytes_of("fa").view_of())
+        .intersection()
+        .collect_str_keys()?
+    assert c_int == op_int
+
+    let c_uni: Vec<str> = dict
+        .search(Automaton.levenshtein("foo", 2u32).union(Automaton.prefix("fa")))
+        .collect_strs(dict)?
+    let op_uni: Vec<str> = OpBuilder.new()
+        .add_set_search(dict.clone(), Automaton.levenshtein("foo", 2u32))
+        .add_set_search(dict.clone(), Automaton.prefix("fa"))
+        .union()
+        .collect_str_keys()?
+    assert c_uni == op_uni
+
+    // Zero-copy set predicates `is_disjoint`, `is_subset`, `is_superset`.
+    let sa: FstSet = make_set(["a", "c", "e"])?
+    let sb: FstSet = make_set(["b", "d", "f"])?
+    let sc: FstSet = make_set(["a", "b", "c", "d", "e"])?
+    assert sa.is_disjoint(sb)
+    assert !sa.is_disjoint(sc)
+    assert sa.is_subset(sc)
+    assert !sc.is_subset(sa)
+    assert sc.is_superset(sa)
+    assert sa.is_subset(sa)
+}
+
+test "property fuzz: random binary FstMap roundtrip, get, range, and prefix vs brute force" (
+    _seed: u64,
+    mut t: std.Tape,
+) {
+    let n_raw: u64 = t.pick(30u64)
+    let raw_keys: Vec<Vec<u8>> = Vec.with_capacity(n_raw)
+    let alphabet: [u8; 8] = [0u8, 1u8, 97u8, 98u8, 99u8, 100u8, 127u8, 255u8]
+    for _ in 0u64..n_raw {
+        let klen: u64 = t.pick(7u64)
+        let k: Vec<u8> = Vec.with_capacity(klen)
+        for _ in 0u64..klen {
+            k.push(alphabet[t.pick(8u64)])
+        }
+        raw_keys.push(move k)
+    }
+    let keys: Vec<Vec<u8>> = sort_and_dedup_bytes(move raw_keys)
+    let vals: Vec<u64> = Vec.with_capacity(keys.len())
+    let mb: MapBuilder = MapBuilder.new()
+    for i in 0u64..keys.len() {
+        let v: u64 = t.draw<u64>()
+        vals.push(v)
+        mb.insert(keys[i].view_of(), v)?
+    }
+    let bytes: Vec<u8> = mb.finish()
+    let map: FstMap = FstMap.from_bytes(move bytes)?
+    map.verify()?
+    assert map.len() == keys.len()
+
+    // 1. Exact get & full stream parity.
+    let all: Vec<Entry> = map.stream().collect(map)
+    assert all.len() == keys.len()
+    for i in 0u64..keys.len() {
+        assert map.get(keys[i].view_of()) == .Some(vals[i])
+        assert all[i].key == keys[i]
+        assert all[i].value == vals[i]
+    }
+
+    // 2. Random range bounds vs brute-force filter.
+    let lo_len: u64 = t.pick(5u64)
+    let lo_k: Vec<u8> = Vec.with_capacity(lo_len)
+    for _ in 0u64..lo_len { lo_k.push(alphabet[t.pick(8u64)]) }
+    let hi_len: u64 = t.pick(5u64)
+    let hi_k: Vec<u8> = Vec.with_capacity(hi_len)
+    for _ in 0u64..hi_len { hi_k.push(alphabet[t.pick(8u64)]) }
+
+    let min_kind: u64 = t.pick(3u64)
+    let max_kind: u64 = t.pick(3u64)
+    let min_b: Bound = if min_kind == 0u64 {
+        .Unbounded
+    } else if min_kind == 1u64 {
+        .Included(lo_k.clone())
+    } else {
+        .Excluded(lo_k.clone())
+    }
+    let max_b: Bound = if max_kind == 0u64 {
+        .Unbounded
+    } else if max_kind == 1u64 {
+        .Included(hi_k.clone())
+    } else {
+        .Excluded(hi_k.clone())
+    }
+
+    let got_r: Vec<Entry> = map.range_entries(move min_b, move max_b)
+    let exp_r: Vec<Entry> = Vec.new<Entry>()
+    for i in 0u64..keys.len() {
+        let ok_min: bool = if min_kind == 0u64 {
+            true
+        } else if min_kind == 1u64 {
+            std.bytes.cmp(keys[i].view_of(), lo_k.view_of()) != .Less
+        } else {
+            std.bytes.cmp(keys[i].view_of(), lo_k.view_of()) == .Greater
+        }
+        let ok_max: bool = if max_kind == 0u64 {
+            true
+        } else if max_kind == 1u64 {
+            std.bytes.cmp(keys[i].view_of(), hi_k.view_of()) != .Greater
+        } else {
+            std.bytes.cmp(keys[i].view_of(), hi_k.view_of()) == .Less
+        }
+        if ok_min && ok_max {
+            exp_r.push(Entry.new(keys[i].clone(), vals[i]))
+        }
+    }
+    assert got_r == exp_r
+
+    // 3. Random prefix search vs brute force.
+    let pre_len: u64 = t.pick(4u64)
+    let pre: Vec<u8> = Vec.with_capacity(pre_len)
+    for _ in 0u64..pre_len { pre.push(alphabet[t.pick(8u64)]) }
+    let got_p: Vec<Entry> = map.prefix_entries(pre.view_of())
+    let exp_p: Vec<Entry> = Vec.new<Entry>()
+    for i in 0u64..keys.len() {
+        let ks: [u8] = keys[i].view_of()
+        if ks.len() >= pre.len() && std.bytes.cmp(ks[0u64..pre.len()], pre.view_of()) == .Equal {
+            exp_p.push(Entry.new(keys[i].clone(), vals[i]))
+        }
+    }
+    assert got_p == exp_p
+}
+
+priv fn draw_small_utf8(mut t: std.Tape, max_chars: u64) -> str fails { std.Malformed } {
+    let pool: [str; 8] = ["a", "b", "c", "d", "é", "☃", "★", "🦀"]
+    let len: u64 = t.pick(max_chars + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * 4u64)
+    for _ in 0u64..len {
+        b.push_str(pool[t.pick(8u64)])
+    }
+    b.to_str()?
+}
+
+test "property fuzz: Levenshtein d=0/1/2, Subsequence, and combinators vs brute force" (
+    _seed: u64,
+    mut t: std.Tape,
+) {
+    let n: u64 = t.pick(24u64)
+    let raw: Vec<str> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        raw.push(draw_small_utf8(mut t, 5u64)?)
+    }
+    let keys: Vec<str> = sort_and_dedup_strs(move raw)
+    let b: MapBuilder = MapBuilder.new()
+    for i in 0u64..keys.len() {
+        b.insert_str(keys[i], i + 100u64)?
+    }
+    let map: FstMap = b.into_map()
+
+    let q1: str = draw_small_utf8(mut t, 4u64)?
+    let q2: str = draw_small_utf8(mut t, 3u64)?
+    let d: u32 = t.pick(3u64).to_u32()
+
+    // Levenshtein parity.
+    let got_lev: Vec<StrEntry> = map.search(Automaton.levenshtein(q1, d)).collect_strs(map)?
+    let exp_lev: Vec<StrEntry> = Vec.new<StrEntry>()
+    for i in 0u64..keys.len() {
+        if levenshtein_distance(q1, keys[i]) <= d.to_u64() {
+            exp_lev.push(StrEntry.new(keys[i].clone(), i + 100u64))
+        }
+    }
+    assert got_lev == exp_lev
+
+    // Subsequence parity.
+    let got_sub: Vec<StrEntry> = map.search(Automaton.subsequence(q2)).collect_strs(map)?
+    let exp_sub: Vec<StrEntry> = Vec.new<StrEntry>()
+    let q2_bytes: [u8] = q2
+    for i in 0u64..keys.len() {
+        let kb: [u8] = keys[i]
+        if is_subsequence(kb, q2_bytes) {
+            exp_sub.push(StrEntry.new(keys[i].clone(), i + 100u64))
+        }
+    }
+    assert got_sub == exp_sub
+
+    // Intersection(Levenshtein, Complement(Subsequence)) parity.
+    let comb: Automaton = Automaton.levenshtein(q1, d).intersection(
+        Automaton.subsequence(q2).complement(),
+    )
+    let got_comb: Vec<StrEntry> = map.search(move comb).collect_strs(map)?
+    let exp_comb: Vec<StrEntry> = Vec.new<StrEntry>()
+    for i in 0u64..keys.len() {
+        let kb: [u8] = keys[i]
+        if levenshtein_distance(q1, keys[i]) <= d.to_u64() && !is_subsequence(kb, q2_bytes) {
+            exp_comb.push(StrEntry.new(keys[i].clone(), i + 100u64))
+        }
+    }
+    assert got_comb == exp_comb
+}
+
+test "property fuzz: multi-FST OpBuilder operations match brute-force oracle" (
+    _seed: u64,
+    mut t: std.Tape,
+) {
+    let universe: [str; 12] = ["", "a", "aa", "ab", "b", "ba", "bb", "c", "ca", "d", "e", "z"]
+    let k_sets: u64 = 2u64 + t.pick(3u64)
+    let counts: Vec<u64> = Vec.filled(12u64, 0u64)
+    let sums: Vec<u64> = Vec.filled(12u64, 0u64)
+    let in_first: Vec<bool> = Vec.filled(12u64, false)
+    let in_other: Vec<bool> = Vec.filled(12u64, false)
+
+    let maps_u: Vec<FstMap> = Vec.with_capacity(k_sets)
+    let maps_i: Vec<FstMap> = Vec.with_capacity(k_sets)
+    let maps_d: Vec<FstMap> = Vec.with_capacity(k_sets)
+    let maps_s: Vec<FstMap> = Vec.with_capacity(k_sets)
+
+    for si in 0u64..k_sets {
+        let b: MapBuilder = MapBuilder.new()
+        for ui in 0u64..12u64 {
+            if t.pick(2u64) == 1u64 {
+                let v: u64 = t.pick(1000u64)
+                b.insert_str(universe[ui], v)?
+                counts[ui] = counts[ui] + 1u64
+                sums[ui] = sums[ui] + v
+                if si == 0u64 {
+                    in_first[ui] = true
+                } else {
+                    in_other[ui] = true
+                }
+            }
+        }
+        let m: FstMap = b.into_map()
+        maps_u.push(m.clone())
+        maps_i.push(m.clone())
+        maps_d.push(m.clone())
+        maps_s.push(move m)
+    }
+
+    let op_u: OpBuilder = OpBuilder.new()
+    for m in move maps_u { op_u.push_map(move m) }
+    let got_u: Vec<StrEntry> = op_u.union().collect_merged_strs(merge_sum)?
+
+    let op_i: OpBuilder = OpBuilder.new()
+    for m in move maps_i { op_i.push_map(move m) }
+    let got_i: Vec<StrEntry> = op_i.intersection().collect_merged_strs(merge_sum)?
+
+    let op_d: OpBuilder = OpBuilder.new()
+    for m in move maps_d { op_d.push_map(move m) }
+    let got_d: Vec<StrEntry> = op_d.difference().collect_merged_strs(merge_first)?
+
+    let op_s: OpBuilder = OpBuilder.new()
+    for m in move maps_s { op_s.push_map(move m) }
+    let got_s: Vec<StrEntry> = op_s.symmetric_difference().collect_merged_strs(merge_sum)?
+
+    let exp_u: Vec<StrEntry> = Vec.new<StrEntry>()
+    let exp_i: Vec<StrEntry> = Vec.new<StrEntry>()
+    let exp_d: Vec<StrEntry> = Vec.new<StrEntry>()
+    let exp_s: Vec<StrEntry> = Vec.new<StrEntry>()
+    for ui in 0u64..12u64 {
+        if counts[ui] > 0u64 {
+            exp_u.push(StrEntry.new(universe[ui].clone(), sums[ui]))
+        }
+        if counts[ui] == k_sets {
+            exp_i.push(StrEntry.new(universe[ui].clone(), sums[ui]))
+        }
+        if in_first[ui] && !in_other[ui] {
+            exp_d.push(StrEntry.new(universe[ui].clone(), sums[ui]))
+        }
+        if (counts[ui] % 2u64) == 1u64 {
+            exp_s.push(StrEntry.new(universe[ui].clone(), sums[ui]))
+        }
+    }
+    assert got_u == exp_u
+    assert got_i == exp_i
+    assert got_d == exp_d
+    assert got_s == exp_s
+}
+
+test "property fuzz: arbitrary random bytes never trap in from_bytes or from_bytes_unverified" (
+    _seed: u64,
+    mut t: std.Tape,
+) {
+    let raw: Vec<u8> = t.bytes(128u64)
+    let raw_len: u64 = raw.len()
+    let raw2: Vec<u8> = raw.clone()
+
+    let verified_ok: bool = try {
+        let m: FstMap = FstMap.from_bytes(move raw)?
+        m.verify()?
+        let _ = m.get_str("a")
+        let _ = m.stream().collect(m)
+        true
+    } catch {
+        Error.Format { .. }
+        | Error.Version { .. }
+        | Error.ChecksumMismatch { .. }
+        | Error.ChecksumMissing
+        | Error.CorruptData { .. } => false
+        _ => ?
+    }
+    // Any buffer shorter than minimum v1/v2 size (32 bytes) must be rejected.
+    assert !(raw_len < 32u64 && verified_ok)
+
+    let unverified_ok: bool = try {
+        let m2: FstMap = FstMap.from_bytes_unverified(move raw2)?
+        let _ = m2.get_str("a")
+        let _ = m2.contains_str("abc")
+        let _ = m2.prefix_str("a").collect(m2)
+        let _ = m2.search(Automaton.levenshtein("a", 1u32)).collect(m2)
+        true
+    } catch {
+        Error.Format { .. } | Error.Version { .. } => false
+        _ => ?
+    }
+    assert !(raw_len < 32u64 && unverified_ok)
+}

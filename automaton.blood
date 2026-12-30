@@ -1,0 +1,743 @@
+/// Composable search automata (`Always`, `Str`, `Prefix`, `Subsequence`, UTF-8/byte `Levenshtein`,
+/// and boolean combinators `Union`, `Intersection`, `Complement`, `StartsWith`).
+namespace fst
+
+/// Inline fixed-capacity DP row for `Levenshtein` queries up to 31 characters and `max_dist <= 254`
+/// (zero heap allocations per transition), with a heap fallback for arbitrarily long queries.
+priv enum LevRow {
+    Small {
+        priv vals: [u8; 32],
+        priv len: u8,
+    },
+    Large(Vec<u32>),
+}
+
+/// Construct the initial DP row `[0, 1, 2, ..., min(m, cap)]` for a query of `m` symbols.
+priv fn LevRow.initial(m: u64, cap: u32) -> LevRow {
+    let n: u64 = m + 1u64
+    if n <= 32u64 && cap <= 255u32 {
+        let vals: [u8; 32] = [0u8; 32]
+        for i in 0u64..n {
+            let v: u64 = if i < cap.to_u64() { i } else { cap.to_u64() }
+            vals[i] = v.to_u8()
+        }
+        .Small { vals, len: n.to_u8() }
+    } else {
+        let v: Vec<u32> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let clamped: u32 = if i < cap.to_u64() { i.to_u32() } else { cap }
+            v.push(clamped)
+        }
+        .Large(move v)
+    }
+}
+
+/// Read cell `i` of the DP row.
+@inline
+priv fn LevRow.at(r: LevRow, i: u64) -> u32 {
+    match r {
+        .Small { vals, len: _ } => vals[i].to_u32(),
+        .Large(v) => v[i],
+    }
+}
+
+/// Final cell `row[m]` (current edit distance to the full query, capped at `max_dist + 1`).
+@inline
+priv fn LevRow.last(r: LevRow) -> u32 {
+    match r {
+        .Small { vals, len } => vals[(len - 1u8).to_u64()].to_u32(),
+        .Large(v) => v[v.len() - 1u64],
+    }
+}
+
+/// Minimum value across all cells `row[0..=m]`.
+@inline
+priv fn LevRow.min_val(r: LevRow) -> u32 {
+    match r {
+        .Small { vals, len } => {
+            let best: u8 = 255u8
+            let n: u64 = len.to_u64()
+            for i in 0u64..n {
+                if vals[i] < best { best = vals[i] }
+            }
+            best.to_u32()
+        }
+        .Large(v) => {
+            let best: u32 = std.u32.MAX
+            for i in 0u64..v.len() {
+                if v[i] < best { best = v[i] }
+            }
+            best
+        }
+    }
+}
+
+/// Advance the Wagner-Fischer DP row by one decoded symbol `sym` (Unicode scalar or raw byte),
+/// returning `(next_row, min_next_val)`.
+priv fn LevRow.step(r: LevRow, query: [u32], sym: u32, cap: u32) -> (LevRow, u32) {
+    let m: u64 = query.len()
+    match r {
+        .Small { vals, len } => {
+            let cap8: u8 = cap.to_u8()
+            let next: [u8; 32] = [0u8; 32]
+            let n0: u8 = if vals[0u64] < cap8 { vals[0u64] + 1u8 } else { cap8 }
+            next[0u64] = n0
+            let best: u8 = n0
+            for i in 0u64..m {
+                let cost: u8 = if query[i] == sym { 0u8 } else { 1u8 }
+                let del: u8 = if vals[i + 1u64] < cap8 { vals[i + 1u64] + 1u8 } else { cap8 }
+                let ins: u8 = if next[i] < cap8 { next[i] + 1u8 } else { cap8 }
+                let sub_raw: u8 = if vals[i] < cap8 { vals[i] + cost } else { cap8 }
+                let sub: u8 = if sub_raw < cap8 { sub_raw } else { cap8 }
+                let v1: u8 = if del <= ins { del } else { ins }
+                let v: u8 = if v1 <= sub { v1 } else { sub }
+                next[i + 1u64] = v
+                if v < best { best = v }
+            }
+            (.Small { vals: next, len }, best.to_u32())
+        }
+        .Large(prev) => {
+            let next: Vec<u32> = Vec.with_capacity(m + 1u64)
+            let n0: u32 = if prev[0u64] < cap { prev[0u64] + 1u32 } else { cap }
+            next.push(n0)
+            let best: u32 = n0
+            for i in 0u64..m {
+                let cost: u32 = if query[i] == sym { 0u32 } else { 1u32 }
+                let del: u32 = if prev[i + 1u64] < cap { prev[i + 1u64] + 1u32 } else { cap }
+                let ins: u32 = if next[i] < cap { next[i] + 1u32 } else { cap }
+                let sub: u32 = if prev[i] < cap {
+                    let s: u32 = prev[i] + cost
+                    if s < cap { s } else { cap }
+                } else {
+                    cap
+                }
+                let v1: u32 = if del <= ins { del } else { ins }
+                let v: u32 = if v1 <= sub { v1 } else { sub }
+                next.push(v)
+                if v < best { best = v }
+            }
+            (.Large(move next), best)
+        }
+    }
+}
+
+/// Deterministic Levenshtein matcher supporting full UTF-8 Unicode scalars (or raw bytes)
+/// at any edit distance with exact DP-row pruning and zero state-table explosion.
+pub struct LevenshteinMatcher {
+    priv query_syms: Vec<u32>,
+    priv query_lead_bytes: Vec<u8>,
+    priv max_dist: u32,
+    priv byte_mode: bool,
+}
+
+/// Compute the leading UTF-8 byte of a Unicode scalar value `cp`.
+@inline
+priv fn utf8_lead_byte(cp: u32) -> u8 {
+    if cp <= 0x7fu32 {
+        cp.to_u8()
+    } else if cp <= 0x7ffu32 {
+        (0xc0u32 | (cp >> 6)).to_u8()
+    } else if cp <= 0xffffu32 {
+        (0xe0u32 | (cp >> 12)).to_u8()
+    } else {
+        (0xf0u32 | (cp >> 18)).to_u8()
+    }
+}
+
+/// Construct a Unicode scalar Levenshtein matcher for `query` within `max_dist` edits.
+pub fn LevenshteinMatcher.new(query: str, max_dist: u32) -> LevenshteinMatcher {
+    let syms: Vec<u32> = Vec.with_capacity(query.len())
+    let leads: Vec<u8> = Vec.with_capacity(query.len())
+    for c: u32 in query.chars() {
+        syms.push(c)
+        leads.push(utf8_lead_byte(c))
+    }
+    LevenshteinMatcher {
+        query_syms: move syms,
+        query_lead_bytes: move leads,
+        max_dist,
+        byte_mode: false,
+    }
+}
+
+/// Construct a byte-level Levenshtein matcher for raw `[u8]` keys within `max_dist` byte edits.
+pub fn LevenshteinMatcher.from_bytes(query: [u8], max_dist: u32) -> LevenshteinMatcher {
+    let syms: Vec<u32> = Vec.with_capacity(query.len())
+    let leads: Vec<u8> = Vec.with_capacity(query.len())
+    for i in 0u64..query.len() {
+        syms.push(query[i].to_u32())
+        leads.push(query[i])
+    }
+    LevenshteinMatcher {
+        query_syms: move syms,
+        query_lead_bytes: move leads,
+        max_dist,
+        byte_mode: true,
+    }
+}
+
+/// Maximum edit distance configured on this matcher.
+pub fn LevenshteinMatcher.max_distance(m: LevenshteinMatcher) -> u32 {
+    m.max_dist
+}
+
+/// Runtime state of a `LevenshteinMatcher` during byte-by-byte FST traversal.
+pub struct LevenshteinState {
+    priv row: LevRow,
+    priv pending_rem: u8,
+    priv partial_cp: u32,
+    priv min_next: u8,
+    priv max_next: u8,
+    priv dead: bool,
+}
+
+priv fn LevenshteinState.dead_state() -> LevenshteinState {
+    LevenshteinState {
+        row: .Small { vals: [0u8; 32], len: 1u8 },
+        pending_rem: 0u8,
+        partial_cp: 0u32,
+        min_next: 0u8,
+        max_next: 0u8,
+        dead: true,
+    }
+}
+
+priv fn LevenshteinMatcher.cap(m: LevenshteinMatcher) -> u32 {
+    if m.max_dist == std.u32.MAX { std.u32.MAX } else { m.max_dist + 1u32 }
+}
+
+priv fn LevenshteinMatcher.start_state(m: LevenshteinMatcher) -> LevenshteinState {
+    let cap: u32 = m.cap()
+    LevenshteinState {
+        row: LevRow.initial(m.query_syms.len(), cap),
+        pending_rem: 0u8,
+        partial_cp: 0u32,
+        min_next: 0u8,
+        max_next: 0u8,
+        dead: false,
+    }
+}
+
+@inline
+priv fn LevenshteinMatcher.is_match_state(m: LevenshteinMatcher, s: LevenshteinState) -> bool {
+    !s.dead && s.pending_rem == 0u8 && s.row.last() <= m.max_dist
+}
+
+@inline
+priv fn LevenshteinMatcher.can_match_state(s: LevenshteinState) -> bool {
+    !s.dead
+}
+
+/// Advance a `LevenshteinState` by a single byte (handling full RFC 3629 UTF-8 decoding
+/// when `byte_mode == false`, with exact DP-row and lead-byte pruning).
+priv fn LevenshteinMatcher.accept_byte(
+    m: LevenshteinMatcher,
+    s: LevenshteinState,
+    byte: u8,
+) -> LevenshteinState {
+    if s.dead {
+        return LevenshteinState.dead_state()
+    }
+    let cap: u32 = m.cap()
+    if m.byte_mode {
+        let stepped: (LevRow, u32) = s.row.step(m.query_syms.view_of(), byte.to_u32(), cap)
+        if stepped.1 > m.max_dist {
+            return LevenshteinState.dead_state()
+        }
+        return LevenshteinState {
+            row: stepped.0,
+            pending_rem: 0u8,
+            partial_cp: 0u32,
+            min_next: 0u8,
+            max_next: 0u8,
+            dead: false,
+        }
+    }
+    if s.pending_rem == 0u8 {
+        if byte <= 0x7fu8 {
+            let stepped: (LevRow, u32) = s.row.step(m.query_syms.view_of(), byte.to_u32(), cap)
+            if stepped.1 > m.max_dist {
+                return LevenshteinState.dead_state()
+            }
+            return LevenshteinState {
+                row: stepped.0,
+                pending_rem: 0u8,
+                partial_cp: 0u32,
+                min_next: 0u8,
+                max_next: 0u8,
+                dead: false,
+            }
+        }
+        // Multi-byte UTF-8 lead byte validation (RFC 3629).
+        let rem: u8 = 0u8
+        let cp: u32 = 0u32
+        let lo: u8 = 0x80u8
+        let hi: u8 = 0xbfu8
+        if byte >= 0xc2u8 && byte <= 0xdfu8 {
+            rem = 1u8
+            cp = (byte & 0x1fu8).to_u32()
+        } else if byte == 0xe0u8 {
+            rem = 2u8
+            cp = 0u32
+            lo = 0xa0u8
+        } else if (byte >= 0xe1u8 && byte <= 0xecu8) || (byte >= 0xeeu8 && byte <= 0xefu8) {
+            rem = 2u8
+            cp = (byte & 0x0fu8).to_u32()
+        } else if byte == 0xedu8 {
+            rem = 2u8
+            cp = 0x0du32
+            hi = 0x9fu8
+        } else if byte == 0xf0u8 {
+            rem = 3u8
+            cp = 0u32
+            lo = 0x90u8
+        } else if byte >= 0xf1u8 && byte <= 0xf3u8 {
+            rem = 3u8
+            cp = (byte & 0x07u8).to_u32()
+        } else if byte == 0xf4u8 {
+            rem = 3u8
+            cp = 0x04u32
+            hi = 0x8fu8
+        } else {
+            return LevenshteinState.dead_state()
+        }
+        // Sound lead-byte pruning: if min(row) == max_dist, only an exact match of some query[i]
+        // with row[i] == max_dist can keep min(next_row) <= max_dist.
+        let min_r: u32 = s.row.min_val()
+        if min_r >= m.max_dist {
+            let can_lead: bool = for i in 0u64..m.query_lead_bytes.len() {
+                if m.query_lead_bytes[i] == byte && s.row.at(i) <= m.max_dist {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !can_lead {
+                return LevenshteinState.dead_state()
+            }
+        }
+        return LevenshteinState {
+            row: s.row.clone(),
+            pending_rem: rem,
+            partial_cp: cp,
+            min_next: lo,
+            max_next: hi,
+            dead: false,
+        }
+    }
+    // Continuation byte of a multi-byte UTF-8 scalar.
+    if byte < s.min_next || byte > s.max_next {
+        return LevenshteinState.dead_state()
+    }
+    let next_cp: u32 = (s.partial_cp << 6) | (byte & 0x3fu8).to_u32()
+    let next_rem: u8 = s.pending_rem - 1u8
+    if next_rem == 0u8 {
+        let stepped: (LevRow, u32) = s.row.step(m.query_syms.view_of(), next_cp, cap)
+        if stepped.1 > m.max_dist {
+            return LevenshteinState.dead_state()
+        }
+        LevenshteinState {
+            row: stepped.0,
+            pending_rem: 0u8,
+            partial_cp: 0u32,
+            min_next: 0u8,
+            max_next: 0u8,
+            dead: false,
+        }
+    } else {
+        LevenshteinState {
+            row: s.row.clone(),
+            pending_rem: next_rem,
+            partial_cp: next_cp,
+            min_next: 0x80u8,
+            max_next: 0xbfu8,
+            dead: false,
+        }
+    }
+}
+
+/// Internal state for `Automaton.Str`.
+@derive(Copy, Eq, Show)
+pub enum StrState {
+    Matching(u64),
+    Dead,
+}
+
+/// Internal state for `Automaton.Prefix`.
+@derive(Copy, Eq, Show)
+pub enum PrefixState {
+    Matching(u64),
+    Matched,
+    Dead,
+}
+
+/// Internal state for `Automaton.StartsWith`.
+pub enum StartsWithState {
+    Done,
+    Running(Box<AutomatonState>),
+}
+
+/// Byte-oriented deterministic query automaton executed during FST traversal.
+/// Supports exact strings, prefixes, subsequences, Unicode/byte Levenshtein edit distance,
+/// and arbitrary boolean compositions (`Union`, `Intersection`, `Complement`, `StartsWith`).
+pub enum Automaton {
+    /// Matches every key.
+    Always,
+    /// Matches an exact byte sequence (compose with `.starts_with()` for prefix queries).
+    Str(Vec<u8>),
+    /// Matches any key starting with the given byte prefix.
+    Prefix(Vec<u8>),
+    /// Matches any key containing the given byte sequence as an ordered subsequence.
+    Subsequence(Vec<u8>),
+    /// Matches keys within a bounded Levenshtein edit distance (UTF-8 scalars or raw bytes).
+    Levenshtein(LevenshteinMatcher),
+    /// Matches any key that starts with a prefix matched by the inner automaton.
+    StartsWith(Box<Automaton>),
+    /// Matches any key accepted by either inner automaton.
+    Union(Box<Automaton>, Box<Automaton>),
+    /// Matches any key accepted by both inner automata.
+    Intersection(Box<Automaton>, Box<Automaton>),
+    /// Matches any key NOT accepted by the inner automaton.
+    Complement(Box<Automaton>),
+}
+
+/// Runtime state corresponding to an `Automaton`.
+pub enum AutomatonState {
+    Always,
+    Str(StrState),
+    Prefix(PrefixState),
+    Subsequence(u64),
+    Levenshtein(LevenshteinState),
+    StartsWith(StartsWithState),
+    Pair(Box<AutomatonState>, Box<AutomatonState>),
+    Wrapped(Box<AutomatonState>),
+}
+
+/// Construct an automaton that matches every key.
+pub fn Automaton.always() -> Automaton {
+    .Always
+}
+
+/// Construct an automaton that matches the exact UTF-8 string `s`.
+pub fn Automaton.str(s: str) -> Automaton {
+    let bs: [u8] = s
+    .Str(clone_slice_bytes(bs))
+}
+
+/// Construct an automaton that matches the exact byte sequence `bs`.
+pub fn Automaton.bytes(bs: [u8]) -> Automaton {
+    .Str(clone_slice_bytes(bs))
+}
+
+/// Construct an automaton that matches any key starting with UTF-8 prefix `p`.
+pub fn Automaton.prefix(p: str) -> Automaton {
+    let bs: [u8] = p
+    .Prefix(clone_slice_bytes(bs))
+}
+
+/// Construct an automaton that matches any key starting with byte prefix `p`.
+pub fn Automaton.prefix_bytes(p: [u8]) -> Automaton {
+    .Prefix(clone_slice_bytes(p))
+}
+
+/// Construct an automaton that matches any key containing UTF-8 string `pat` as a subsequence.
+pub fn Automaton.subsequence(pat: str) -> Automaton {
+    let bs: [u8] = pat
+    .Subsequence(clone_slice_bytes(bs))
+}
+
+/// Construct an automaton that matches any key containing `pat` as a byte subsequence.
+pub fn Automaton.subsequence_bytes(pat: [u8]) -> Automaton {
+    .Subsequence(clone_slice_bytes(pat))
+}
+
+/// Construct a Unicode-scalar Levenshtein automaton matching keys within `max_dist` edits of `query`.
+pub fn Automaton.levenshtein(query: str, max_dist: u32) -> Automaton {
+    .Levenshtein(LevenshteinMatcher.new(query, max_dist))
+}
+
+/// Construct a byte-level Levenshtein automaton matching keys within `max_dist` byte edits of `query`.
+pub fn Automaton.levenshtein_bytes(query: [u8], max_dist: u32) -> Automaton {
+    .Levenshtein(LevenshteinMatcher.from_bytes(query, max_dist))
+}
+
+/// Combinator matching keys that start with any prefix matched by `a`.
+pub fn Automaton.starts_with(move a: Automaton) -> Automaton {
+    .StartsWith(Box.new(move a))
+}
+
+/// Combinator matching keys matched by either `a` or `b`.
+pub fn Automaton.union(move a: Automaton, move b: Automaton) -> Automaton {
+    .Union(Box.new(move a), Box.new(move b))
+}
+
+/// Combinator matching keys matched by both `a` and `b`.
+pub fn Automaton.intersection(move a: Automaton, move b: Automaton) -> Automaton {
+    .Intersection(Box.new(move a), Box.new(move b))
+}
+
+/// Combinator matching keys NOT matched by `a`.
+pub fn Automaton.complement(move a: Automaton) -> Automaton {
+    .Complement(Box.new(move a))
+}
+
+/// Return the initial state of `aut`.
+pub fn Automaton.start(aut: Automaton) -> AutomatonState {
+    match aut {
+        .Always => .Always,
+        .Str(_) => .Str(.Matching(0u64)),
+        .Prefix(p) => if p.is_empty() { .Prefix(.Matched) } else { .Prefix(.Matching(0u64)) },
+        .Subsequence(_) => .Subsequence(0u64),
+        .Levenshtein(lm) => .Levenshtein(lm.start_state()),
+        .StartsWith(inner) => {
+            let st: AutomatonState = inner.view().start()
+            if inner.view().is_match(st) {
+                .StartsWith(.Done)
+            } else {
+                .StartsWith(.Running(Box.new(move st)))
+            }
+        }
+        .Union(a, b) => .Pair(Box.new(a.view().start()), Box.new(b.view().start())),
+        .Intersection(a, b) => .Pair(Box.new(a.view().start()), Box.new(b.view().start())),
+        .Complement(inner) => .Wrapped(Box.new(inner.view().start())),
+    }
+}
+
+/// True iff `state` is an accepting (match) state for `aut`.
+pub fn Automaton.is_match(aut: Automaton, state: AutomatonState) -> bool {
+    match (aut, state) {
+        (.Always, _) => true,
+        (.Str(pat), .Str(ss)) => match ss {
+            .Matching(pos) => pos == pat.len(),
+            .Dead => false,
+        },
+        (.Prefix(_), .Prefix(ps)) => match ps {
+            .Matched => true,
+            _ => false,
+        },
+        (.Subsequence(pat), .Subsequence(pos)) => pos == pat.len(),
+        (.Levenshtein(lm), .Levenshtein(ls)) => lm.is_match_state(ls),
+        (.StartsWith(_), .StartsWith(sw)) => match sw {
+            .Done => true,
+            .Running(_) => false,
+        },
+        (.Union(a, b), .Pair(sa, sb)) => {
+            a.view().is_match(sa.view()) || b.view().is_match(sb.view())
+        }
+        (.Intersection(a, b), .Pair(sa, sb)) => {
+            a.view().is_match(sa.view()) && b.view().is_match(sb.view())
+        }
+        (.Complement(inner), .Wrapped(si)) => !inner.view().is_match(si.view()),
+        _ => false,
+    }
+}
+
+/// True iff `state` can still lead to a match after zero or more bytes (pruning predicate).
+pub fn Automaton.can_match(aut: Automaton, state: AutomatonState) -> bool {
+    match (aut, state) {
+        (.Always, _) => true,
+        (.Str(_), .Str(ss)) => match ss {
+            .Matching(_) => true,
+            .Dead => false,
+        },
+        (.Prefix(_), .Prefix(ps)) => match ps {
+            .Dead => false,
+            _ => true,
+        },
+        (.Subsequence(_), .Subsequence(_)) => true,
+        (.Levenshtein(_), .Levenshtein(ls)) => LevenshteinMatcher.can_match_state(ls),
+        (.StartsWith(inner), .StartsWith(sw)) => match sw {
+            .Done => true,
+            .Running(si) => inner.view().can_match(si.view()),
+        },
+        (.Union(a, b), .Pair(sa, sb)) => {
+            a.view().can_match(sa.view()) || b.view().can_match(sb.view())
+        }
+        (.Intersection(a, b), .Pair(sa, sb)) => {
+            a.view().can_match(sa.view()) && b.view().can_match(sb.view())
+        }
+        (.Complement(inner), .Wrapped(si)) => !inner.view().will_always_match(si.view()),
+        _ => false,
+    }
+}
+
+/// True iff every possible continuation from `state` is guaranteed to match.
+pub fn Automaton.will_always_match(aut: Automaton, state: AutomatonState) -> bool {
+    match (aut, state) {
+        (.Always, _) => true,
+        (.Str(_), _) => false,
+        (.Prefix(_), .Prefix(ps)) => match ps {
+            .Matched => true,
+            _ => false,
+        },
+        (.Subsequence(pat), .Subsequence(pos)) => pos == pat.len(),
+        (.Levenshtein(_), _) => false,
+        (.StartsWith(_), .StartsWith(sw)) => match sw {
+            .Done => true,
+            .Running(_) => false,
+        },
+        (.Union(a, b), .Pair(sa, sb)) => {
+            a.view().will_always_match(sa.view()) || b.view().will_always_match(sb.view())
+        }
+        (.Intersection(a, b), .Pair(sa, sb)) => {
+            a.view().will_always_match(sa.view()) && b.view().will_always_match(sb.view())
+        }
+        (.Complement(inner), .Wrapped(si)) => !inner.view().can_match(si.view()),
+        _ => false,
+    }
+}
+
+/// Compute the next automaton state after consuming `byte`.
+pub fn Automaton.accept(aut: Automaton, state: AutomatonState, byte: u8) -> AutomatonState {
+    match (aut, state) {
+        (.Always, _) => .Always,
+        (.Str(pat), .Str(ss)) => match ss {
+            .Matching(pos) => {
+                if pos < pat.len() && pat[pos] == byte {
+                    .Str(.Matching(pos + 1u64))
+                } else {
+                    .Str(.Dead)
+                }
+            }
+            .Dead => .Str(.Dead),
+        },
+        (.Prefix(p), .Prefix(ps)) => match ps {
+            .Matched => .Prefix(.Matched),
+            .Dead => .Prefix(.Dead),
+            .Matching(pos) => {
+                if pos < p.len() && p[pos] == byte {
+                    if pos + 1u64 == p.len() {
+                        .Prefix(.Matched)
+                    } else {
+                        .Prefix(.Matching(pos + 1u64))
+                    }
+                } else {
+                    .Prefix(.Dead)
+                }
+            }
+        },
+        (.Subsequence(pat), .Subsequence(pos)) => {
+            if pos < pat.len() && pat[pos] == byte {
+                .Subsequence(pos + 1u64)
+            } else {
+                .Subsequence(pos)
+            }
+        }
+        (.Levenshtein(lm), .Levenshtein(ls)) => .Levenshtein(lm.accept_byte(ls, byte)),
+        (.StartsWith(inner), .StartsWith(sw)) => match sw {
+            .Done => .StartsWith(.Done),
+            .Running(si) => {
+                let next_inner: AutomatonState = inner.view().accept(si.view(), byte)
+                if inner.view().is_match(next_inner) {
+                    .StartsWith(.Done)
+                } else {
+                    .StartsWith(.Running(Box.new(move next_inner)))
+                }
+            }
+        },
+        (.Union(a, b), .Pair(sa, sb)) => {
+            let na: AutomatonState = a.view().accept(sa.view(), byte)
+            let nb: AutomatonState = b.view().accept(sb.view(), byte)
+            .Pair(Box.new(move na), Box.new(move nb))
+        }
+        (.Intersection(a, b), .Pair(sa, sb)) => {
+            let na: AutomatonState = a.view().accept(sa.view(), byte)
+            let nb: AutomatonState = b.view().accept(sb.view(), byte)
+            .Pair(Box.new(move na), Box.new(move nb))
+        }
+        (.Complement(inner), .Wrapped(si)) => {
+            let ni: AutomatonState = inner.view().accept(si.view(), byte)
+            .Wrapped(Box.new(move ni))
+        }
+        _ => .Str(.Dead),
+    }
+}
+
+/// Evaluate `aut` directly on a single byte slice `bs` (useful for testing and ad-hoc checks).
+pub fn Automaton.matches_bytes(aut: Automaton, bs: [u8]) -> bool {
+    let st: AutomatonState = aut.start()
+    for i in 0u64..bs.len() {
+        if !aut.can_match(st) {
+            return false
+        }
+        st = aut.accept(st, bs[i])
+    }
+    aut.is_match(st)
+}
+
+/// Evaluate `aut` directly on a UTF-8 string `s`.
+pub fn Automaton.matches_str(aut: Automaton, s: str) -> bool {
+    let bs: [u8] = s
+    aut.matches_bytes(bs)
+}
+
+/// Exact Unicode-scalar Levenshtein edit distance (insertions, deletions, substitutions = 1).
+pub fn levenshtein_distance(a: str, b: str) -> u64 {
+    let ca: Vec<u32> = Vec.with_capacity(a.len())
+    for c: u32 in a.chars() {
+        ca.push(c)
+    }
+    let cb: Vec<u32> = Vec.with_capacity(b.len())
+    for c: u32 in b.chars() {
+        cb.push(c)
+    }
+    levenshtein_u32(ca.view_of(), cb.view_of())
+}
+
+/// Exact byte-level Levenshtein edit distance over arbitrary `[u8]` slices.
+pub fn levenshtein_distance_bytes(a: [u8], b: [u8]) -> u64 {
+    let ca: Vec<u32> = Vec.with_capacity(a.len())
+    for i in 0u64..a.len() {
+        ca.push(a[i].to_u32())
+    }
+    let cb: Vec<u32> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        cb.push(b[i].to_u32())
+    }
+    levenshtein_u32(ca.view_of(), cb.view_of())
+}
+
+priv fn levenshtein_u32(a: [u32], b: [u32]) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    if m == 0u64 { return n }
+    if n == 0u64 { return m }
+    let prev: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let curr: Vec<u64> = Vec.filled(n + 1u64, 0u64)
+    for j in 0u64..=n {
+        prev.push(j)
+    }
+    for i in 0u64..m {
+        curr[0u64] = i + 1u64
+        for j in 0u64..n {
+            let cost: u64 = if a[i] == b[j] { 0u64 } else { 1u64 }
+            let del: u64 = prev[j + 1u64] + 1u64
+            let ins: u64 = curr[j] + 1u64
+            let sub: u64 = prev[j] + cost
+            let best: u64 = if del <= ins { del } else { ins }
+            curr[j + 1u64] = if best <= sub { best } else { sub }
+        }
+        for j in 0u64..=n {
+            prev[j] = curr[j]
+        }
+    }
+    prev[n]
+}
+
+/// True iff `needle` appears as an ordered byte subsequence of `haystack`.
+pub fn is_subsequence(haystack: [u8], needle: [u8]) -> bool {
+    let pos: u64 = 0u64
+    let n: u64 = needle.len()
+    if n == 0u64 {
+        return true
+    }
+    for i in 0u64..haystack.len() {
+        if haystack[i] == needle[pos] {
+            pos += 1u64
+            if pos == n {
+                return true
+            }
+        }
+    }
+    false
+}

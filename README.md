@@ -194,7 +194,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `BurntSushi/fst` 0.4.7 using identical fixtures, identical FNV-1a 64-bit output checksums (`763457661514701460`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `BurntSushi/fst` 0.4.7 using identical fixtures, identical FNV-1a 64-bit output checksums (`763457661514701460`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Build two in-memory FST maps (5,000 + 1,500 sorted keys), run 2,000 point lookups, 20 range queries, 20 subsequence queries, 15 Levenshtein distance-1/2 DFA queries, plus streaming multi-FST `union` and `intersection`.
 
@@ -205,8 +205,8 @@ Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3
 | **Native ELF binary** (stripped release) | 287.1 KiB | 394.0 KiB | -27% |
 | **Release build time** (cold) | 3.2s | 5.3s | 1.7× faster Blood build |
 | **WASM32 speed** (Node V8, 0 host imports) | 5.101 ms/call | 11.786 ms/call | **Blood 2.31× faster** |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 161.2 KiB / **71.0 KiB** | 117.9 KiB / 56.5 KiB | 26% gzip |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 104.7 KiB / **60.7 KiB** | 92.5 KiB / 52.4 KiB | 16% gzip |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 161.2 KiB / **71.0 KiB** | 117.9 KiB / 56.5 KiB | +26% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 104.7 KiB / **60.7 KiB** | 92.5 KiB / 52.4 KiB | +16% gzip |
 | **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0` (4.79s) | — | 0 failed, 0 refused |
 
 > **Honest note:** In `v0.2.0`, an inline `Copy` registry, direct byte-level zero-struct lookups, 2-bit register-packed Levenshtein DP with De Bruijn `ctz` suffix walks, DAG `dead_bound` subsequence pruning, and heapless 2-way set ops flipped the lead against Andrew Gallant's `BurntSushi/fst` to **Blood 2.34× faster natively** (`3.797 ms` vs `8.868 ms`) and **2.31× faster in WASM32**, while using **-65% Peak RSS** (`2684` vs `7708 KiB`) and -27% ELF.
